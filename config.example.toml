@@ -103,3 +103,22 @@ password_file = "/etc/mailsift/caldav.pass"
 # Carriers without a 17track mapping are skipped silently.
 # [seventeentrack]
 # token_file = "/etc/mailsift/seventeentrack.token"
+
+# Multi-user mode (milter only). Each [[user]] entry claims one or more
+# envelope recipients (RCPT TO) and supplies its own targets, so one
+# milter instance can serve many local mailboxes. Every target key above
+# (events_dir, [caldav], bills_dir, [receipts_forward], ...) is valid
+# inside a [[user]] entry. Matching is case-insensitive; a recipient
+# matching no entry falls back to the top-level targets above. Each
+# address may be claimed by at most one entry.
+#
+# [[user]]
+# recipients = ["alice@example.org", "a.lice@example.org"]
+# events_dir = "/home/alice/events"
+# bills_dir = "/home/alice/bills"
+#
+# [[user]]
+# recipients = ["bob@example.org"]
+# [user.caldav]
+# url = "https://cal.example.org/bob/"
+# password_file = "/etc/mailsift/bob-caldav.pass"

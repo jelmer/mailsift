@@ -292,7 +292,7 @@ struct EventTargetArgs {
 impl EventTargetArgs {
     fn build_sink(
         &self,
-        config: &Config,
+        targets: mailsift::config::TargetsView<'_>,
         runtime: &tokio::runtime::Handle,
     ) -> Result<EventSinkKind> {
         // A CLI flag for one target picks that target exclusively and
@@ -308,8 +308,8 @@ impl EventTargetArgs {
             (Some(dir), None) => (Some(dir.clone()), None),
             (None, Some(url)) => (None, Some(url.clone())),
             (None, None) => (
-                config.events_dir.clone(),
-                config.caldav.as_ref().map(|c: &CaldavConfig| c.url.clone()),
+                targets.events_dir.cloned(),
+                targets.caldav.map(|c: &CaldavConfig| c.url.clone()),
             ),
         };
 
@@ -320,11 +320,11 @@ impl EventTargetArgs {
             (Some(dir), None) => Ok(EventSinkKind::LocalDir(dir)),
             (None, Some(raw_url)) => {
                 let CaldavTarget { url, user } = parse_caldav_url(&raw_url)?;
-                let user = user.or_else(|| config.caldav.as_ref().and_then(|c| c.user.clone()));
+                let user = user.or_else(|| targets.caldav.and_then(|c| c.user.clone()));
                 let password_file = self
                     .caldav_password_file
                     .clone()
-                    .or_else(|| config.caldav.as_ref().and_then(|c| c.password_file.clone()));
+                    .or_else(|| targets.caldav.and_then(|c| c.password_file.clone()));
                 let password = password_file.as_deref().map(read_secret_file).transpose()?;
                 Ok(EventSinkKind::Caldav(caldav::CaldavSink::new(
                     url,
@@ -394,7 +394,7 @@ impl ScanArgs {
         config: &Config,
         runtime: &tokio::runtime::Handle,
     ) -> Result<ScanSetup> {
-        let sink = self.target.build_sink(config, runtime)?;
+        let sink = self.target.build_sink(config.targets(), runtime)?;
         let seen = scan_seen_store(&sink, self.no_dedup, self.dry_run);
         let message_index = if self.dry_run {
             None
@@ -403,9 +403,9 @@ impl ScanArgs {
         };
         let extractors_dir = resolve_extractors(self.extractors.clone(), config);
         let extractors = select_extractors(discover_required(&extractors_dir)?, only)?;
-        let dirs = self.artifacts.resolve(config, runtime)?;
-        let trackers = build_trackers(&self.trackers, config, runtime)?;
-        let firefly = build_firefly(&self.firefly, config, runtime)?;
+        let dirs = self.artifacts.resolve(config.targets(), runtime)?;
+        let trackers = build_trackers(&self.trackers, config.targets(), runtime)?;
+        let firefly = build_firefly(&self.firefly, config.targets(), runtime)?;
         // Log per-extractor stats by default. `--no-stats` opts out for
         // one-off bulk imports whose skew you don't want reflected in
         // the dashboard.
@@ -902,32 +902,24 @@ struct ArtifactDirArgs {
 impl ArtifactDirArgs {
     fn resolve(
         &self,
-        config: &Config,
+        targets: mailsift::config::TargetsView<'_>,
         runtime: &tokio::runtime::Handle,
     ) -> Result<ResolvedArtifactTargets> {
-        let bills = self
-            .bills_dir
-            .as_ref()
-            .or(config.bills_dir.as_ref())
-            .cloned();
-        let parcels = self
-            .parcels_dir
-            .as_ref()
-            .or(config.parcels_dir.as_ref())
-            .cloned();
+        let bills = self.bills_dir.as_ref().or(targets.bills_dir).cloned();
+        let parcels = self.parcels_dir.as_ref().or(targets.parcels_dir).cloned();
         let subscriptions = self
             .subscriptions_dir
             .as_ref()
-            .or(config.subscriptions_dir.as_ref())
+            .or(targets.subscriptions_dir)
             .cloned();
         let reservations = self
             .reservations_dir
             .as_ref()
-            .or(config.reservations_dir.as_ref())
+            .or(targets.reservations_dir)
             .cloned();
 
-        let receipts = self.build_receipts_sink(config, runtime)?;
-        let tickets = self.build_tickets_sink(config, runtime)?;
+        let receipts = self.build_receipts_sink(targets, runtime)?;
+        let tickets = self.build_tickets_sink(targets, runtime)?;
 
         Ok(ResolvedArtifactTargets {
             bills,
@@ -944,7 +936,7 @@ impl ArtifactDirArgs {
     /// overrides the config layer when any CLI variant is set.
     fn build_receipts_sink(
         &self,
-        config: &Config,
+        targets: mailsift::config::TargetsView<'_>,
         runtime: &tokio::runtime::Handle,
     ) -> Result<Option<mailsift::targets::receipts::ReceiptSink>> {
         use mailsift::targets::receipts::ReceiptSink;
@@ -979,14 +971,14 @@ impl ArtifactDirArgs {
         }
 
         // Config fallback. Config::validate has ruled out conflicts.
-        if let Some(dir) = &config.receipts_dir {
+        if let Some(dir) = targets.receipts_dir {
             return Ok(Some(ReceiptSink::LocalDir(dir.clone())));
         }
-        if let Some(c) = config.receipts_webdav.as_ref() {
+        if let Some(c) = targets.receipts_webdav {
             let sink = build_webdav_sink(&c.url, None, Some(c), runtime)?;
             return Ok(Some(ReceiptSink::Webdav(sink)));
         }
-        if let Some(cfg) = config.receipts_forward.as_ref() {
+        if let Some(cfg) = targets.receipts_forward {
             let fwd = build_config_forwarder(cfg, runtime)?;
             return Ok(Some(ReceiptSink::Forward(fwd)));
         }
@@ -1026,7 +1018,7 @@ impl ArtifactDirArgs {
     /// the `--events-dir` / `--caldav-url` conflict for events).
     fn build_tickets_sink(
         &self,
-        config: &Config,
+        targets: mailsift::config::TargetsView<'_>,
         runtime: &tokio::runtime::Handle,
     ) -> Result<Option<mailsift::targets::tickets::TicketSink>> {
         use mailsift::targets::tickets::TicketSink;
@@ -1044,9 +1036,9 @@ impl ArtifactDirArgs {
             (cli_local, cli_remote, None)
         } else {
             (
-                config.tickets_dir.clone(),
-                config.tickets_webdav.as_ref().map(|c| c.url.clone()),
-                config.tickets_webdav.as_ref(),
+                targets.tickets_dir.cloned(),
+                targets.tickets_webdav.map(|c| c.url.clone()),
+                targets.tickets_webdav,
             )
         };
 
@@ -1396,7 +1388,7 @@ fn scan_seen_store(
 /// parcels target turns into a no-op.
 fn build_trackers(
     cli: &TrackerArgs,
-    config: &Config,
+    targets: mailsift::config::TargetsView<'_>,
     runtime: &tokio::runtime::Handle,
 ) -> Result<mailsift::targets::trackers::Trackers> {
     use mailsift::targets::{karrio::KarrioClient, seventeentrack::SeventeenTrackClient};
@@ -1405,11 +1397,11 @@ fn build_trackers(
     let karrio_url = cli
         .karrio_url
         .as_ref()
-        .or_else(|| config.karrio.as_ref().map(|k| &k.url));
+        .or_else(|| targets.karrio.map(|k| &k.url));
     let karrio_token_file = cli
         .karrio_token_file
         .as_ref()
-        .or_else(|| config.karrio.as_ref().map(|k| &k.token_file));
+        .or_else(|| targets.karrio.map(|k| &k.token_file));
     if let (Some(url), Some(token_file)) = (karrio_url, karrio_token_file) {
         let token = read_secret_file(token_file)?;
         trackers.push(KarrioClient::new(url.clone(), token, runtime.clone())?);
@@ -1418,7 +1410,7 @@ fn build_trackers(
     let st_token_file = cli
         .seventeentrack_token_file
         .as_ref()
-        .or_else(|| config.seventeentrack.as_ref().map(|s| &s.token_file));
+        .or_else(|| targets.seventeentrack.map(|s| &s.token_file));
     if let Some(token_file) = st_token_file {
         let token = read_secret_file(token_file)?;
         trackers.push(SeventeenTrackClient::new(token, runtime.clone())?);
@@ -1432,17 +1424,17 @@ fn build_trackers(
 /// token file (or vice versa).
 fn build_firefly(
     cli: &FireflyArgs,
-    config: &Config,
+    targets: mailsift::config::TargetsView<'_>,
     runtime: &tokio::runtime::Handle,
 ) -> Result<Option<mailsift::targets::firefly::FireflySink>> {
     let url = cli
         .firefly_url
         .as_ref()
-        .or_else(|| config.firefly.as_ref().map(|f| &f.url));
+        .or_else(|| targets.firefly.map(|f| &f.url));
     let token_file = cli
         .firefly_token_file
         .as_ref()
-        .or_else(|| config.firefly.as_ref().map(|f| &f.token_file));
+        .or_else(|| targets.firefly.map(|f| &f.token_file));
     match (url, token_file) {
         (Some(url), Some(token_file)) => {
             let token = read_secret_file(token_file)?;
@@ -1617,12 +1609,12 @@ fn run() -> Result<()> {
             explain,
             received_at,
         } => {
-            let sink = target.build_sink(&config, runtime.handle())?;
+            let sink = target.build_sink(config.targets(), runtime.handle())?;
             let extractors_dir = resolve_extractors(extractors, &config);
             let extractors = discover_required(&extractors_dir)?;
-            let dirs = artifacts.resolve(&config, runtime.handle())?;
-            let trackers = build_trackers(&trackers, &config, runtime.handle())?;
-            let firefly = build_firefly(&firefly, &config, runtime.handle())?;
+            let dirs = artifacts.resolve(config.targets(), runtime.handle())?;
+            let trackers = build_trackers(&trackers, config.targets(), runtime.handle())?;
+            let firefly = build_firefly(&firefly, config.targets(), runtime.handle())?;
             let raw = if path == Path::new("-") {
                 let mut buf = Vec::new();
                 use std::io::Read;
@@ -1836,38 +1828,102 @@ fn run() -> Result<()> {
             firefly,
             deadline_secs,
         } => {
-            let sink = target.build_sink(&config, runtime.handle())?;
             let extractors_dir = resolve_extractors(extractors, &config);
             let extractors = discover_required(&extractors_dir)?;
-            let dirs = artifacts.resolve(&config, runtime.handle())?;
-            let tickets_sink = dirs.tickets.map(std::sync::Arc::new);
-            let trackers = build_trackers(&trackers, &config, runtime.handle())?;
-            let firefly_sink =
-                build_firefly(&firefly, &config, runtime.handle())?.map(std::sync::Arc::new);
-            let receipts_sink = dirs.receipts.map(std::sync::Arc::new);
-            let seen_store = open_seen_store();
-            let config = milter::MilterConfig {
+
+            // Recorder and seen.db are process-wide: the same NDJSON
+            // event log and the same dedup/message-index database back
+            // every user's targets. Build them once and clone the cheap
+            // handles (Recorder is a path; Store wraps an Arc) into each
+            // OwnedTargets.
+            //
+            // Long-running daemon: record every extractor decision so
+            // `mailsift stats` has useful data.
+            let recorder = mailsift::stats::Recorder::default_file();
+            let seen = open_seen_store();
+
+            // The top-level targets are the default: any recipient
+            // without a matching `[[user]]` entry routes here. The CLI
+            // target flags override the top-level config only; per-user
+            // entries always come from config.
+            let default = build_owned_targets(
+                &target,
+                &artifacts,
+                &trackers,
+                &firefly,
+                config.targets(),
+                &config.trusted_forwarders,
+                &recorder,
+                &seen,
+                runtime.handle(),
+            )
+            .context("building default (top-level) targets")?;
+
+            let mut router = milter::UserRouter::new(default);
+            for user in &config.users {
+                // Per-user entries take no CLI flags: the recipient
+                // owns a full target set in config. Pass empty CLI
+                // arg structs so only the user's config layer applies.
+                let owned = build_owned_targets(
+                    &EventTargetArgs::default(),
+                    &ArtifactDirArgs::default(),
+                    &TrackerArgs::default(),
+                    &FireflyArgs::default(),
+                    user.targets(),
+                    &config.trusted_forwarders,
+                    &recorder,
+                    &seen,
+                    runtime.handle(),
+                )
+                .with_context(|| {
+                    format!("building targets for user {}", user.recipients.join(", "))
+                })?;
+                router.add_user(&user.recipients, owned);
+            }
+
+            let milter_config = milter::MilterConfig {
                 extractors: std::sync::Arc::new(extractors),
-                targets: pipeline::OwnedTargets {
-                    event_sink: std::sync::Arc::new(sink),
-                    bills_dir: dirs.bills,
-                    parcels_dir: dirs.parcels,
-                    subscriptions_dir: dirs.subscriptions,
-                    reservations_dir: dirs.reservations,
-                    receipts: receipts_sink,
-                    tickets: tickets_sink,
-                    firefly: firefly_sink,
-                    trackers: (!trackers.is_empty()).then(|| std::sync::Arc::new(trackers)),
-                    trusted_forwarders: config.trusted_forwarders.clone(),
-                    // Long-running daemon: record every extractor
-                    // decision so `mailsift stats` has useful data.
-                    recorder: mailsift::stats::Recorder::default_file(),
-                    seen: seen_store.clone(),
-                    message_index: seen_store,
-                },
+                router: std::sync::Arc::new(router),
                 deadline: Duration::from_secs(deadline_secs),
             };
-            runtime.block_on(milter::run(&socket, config))
+            runtime.block_on(milter::run(&socket, milter_config))
         }
     }
+}
+
+/// Build a full [`pipeline::OwnedTargets`] for one routing destination
+/// (the milter's top-level default or one `[[user]]` entry). Shared by
+/// both so a per-user target set is constructed by the exact same code
+/// as the default one.
+#[allow(clippy::too_many_arguments)]
+fn build_owned_targets(
+    target: &EventTargetArgs,
+    artifacts: &ArtifactDirArgs,
+    trackers: &TrackerArgs,
+    firefly: &FireflyArgs,
+    view: mailsift::config::TargetsView<'_>,
+    trusted_forwarders: &[String],
+    recorder: &mailsift::stats::Recorder,
+    seen: &Option<mailsift::seen::Store>,
+    runtime: &tokio::runtime::Handle,
+) -> Result<pipeline::OwnedTargets> {
+    let sink = target.build_sink(view, runtime)?;
+    let dirs = artifacts.resolve(view, runtime)?;
+    let trackers = build_trackers(trackers, view, runtime)?;
+    let firefly_sink = build_firefly(firefly, view, runtime)?.map(std::sync::Arc::new);
+    Ok(pipeline::OwnedTargets {
+        event_sink: std::sync::Arc::new(sink),
+        bills_dir: dirs.bills,
+        parcels_dir: dirs.parcels,
+        subscriptions_dir: dirs.subscriptions,
+        reservations_dir: dirs.reservations,
+        receipts: dirs.receipts.map(std::sync::Arc::new),
+        tickets: dirs.tickets.map(std::sync::Arc::new),
+        firefly: firefly_sink,
+        trackers: (!trackers.is_empty()).then(|| std::sync::Arc::new(trackers)),
+        trusted_forwarders: trusted_forwarders.to_vec(),
+        recorder: recorder.clone(),
+        seen: seen.clone(),
+        message_index: seen.clone(),
+    })
 }

@@ -81,6 +81,11 @@ pub struct Config {
     /// duplicating it.
     #[serde(default)]
     pub firefly: Option<FireflyConfig>,
+    /// Per-recipient target overrides for the milter's multi-user mode.
+    /// Empty by default, in which case every message routes to the
+    /// top-level targets. Configured as `[[user]]` table arrays.
+    #[serde(default, rename = "user")]
+    pub users: Vec<UserConfig>,
     /// Email addresses that are allowed to forward vendor mail to us.
     /// When the outer `From:` matches one of these and the mail
     /// carries a `message/rfc822` attachment, the pipeline acts on the
@@ -88,6 +93,156 @@ pub struct Config {
     /// the inner mail's own `Authentication-Results` header.
     #[serde(default)]
     pub trusted_forwarders: Vec<String>,
+}
+
+/// Per-recipient target overrides for the milter's multi-user mode.
+///
+/// A `[[user]]` entry names one or more envelope recipients and its own
+/// copy of the target fields. When the milter processes a message, each
+/// RCPT TO address is matched (case-insensitively) against every
+/// entry's `recipients`; a match routes that recipient's copy of the
+/// message to this entry's targets. Recipients matching no entry fall
+/// back to the top-level targets.
+///
+/// The target fields mirror [`Config`]'s. They can't be shared via a
+/// flattened sub-struct: serde silently drops `deny_unknown_fields`
+/// when `flatten` is in play, and rejecting typos in the config is
+/// worth the duplication.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserConfig {
+    /// Envelope recipient addresses this entry owns. Matched
+    /// case-insensitively against RCPT TO.
+    pub recipients: Vec<String>,
+    #[serde(default)]
+    pub bills_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub parcels_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub subscriptions_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub reservations_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub receipts_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub receipts_webdav: Option<WebdavConfig>,
+    #[serde(default)]
+    pub receipts_forward: Option<ReceiptForwardConfig>,
+    #[serde(default)]
+    pub tickets_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub tickets_webdav: Option<WebdavConfig>,
+    #[serde(default)]
+    pub events_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub caldav: Option<CaldavConfig>,
+    #[serde(default)]
+    pub karrio: Option<KarrioConfig>,
+    #[serde(default)]
+    pub seventeentrack: Option<SeventeenTrackConfig>,
+    #[serde(default)]
+    pub firefly: Option<FireflyConfig>,
+}
+
+/// Borrowed view over the target-bearing fields common to [`Config`]
+/// and [`UserConfig`]. Sink construction in `main.rs` takes one of
+/// these instead of a whole `Config`, so the milter can build a
+/// distinct set of sinks per `[[user]]` entry from the same code.
+#[derive(Clone, Copy)]
+pub struct TargetsView<'a> {
+    pub bills_dir: Option<&'a PathBuf>,
+    pub parcels_dir: Option<&'a PathBuf>,
+    pub subscriptions_dir: Option<&'a PathBuf>,
+    pub reservations_dir: Option<&'a PathBuf>,
+    pub receipts_dir: Option<&'a PathBuf>,
+    pub receipts_webdav: Option<&'a WebdavConfig>,
+    pub receipts_forward: Option<&'a ReceiptForwardConfig>,
+    pub tickets_dir: Option<&'a PathBuf>,
+    pub tickets_webdav: Option<&'a WebdavConfig>,
+    pub events_dir: Option<&'a PathBuf>,
+    pub caldav: Option<&'a CaldavConfig>,
+    pub karrio: Option<&'a KarrioConfig>,
+    pub seventeentrack: Option<&'a SeventeenTrackConfig>,
+    pub firefly: Option<&'a FireflyConfig>,
+}
+
+impl<'a> TargetsView<'a> {
+    fn validate(&self) -> Result<()> {
+        if self.events_dir.is_some() && self.caldav.is_some() {
+            anyhow::bail!("specifies both events_dir and [caldav]; pick one");
+        }
+
+        let receipts_variants = self.receipts_dir.is_some() as u8
+            + self.receipts_webdav.is_some() as u8
+            + self.receipts_forward.is_some() as u8;
+        if receipts_variants > 1 {
+            anyhow::bail!(
+                "specifies more than one of receipts_dir, [receipts_webdav], [receipts_forward]; pick one"
+            );
+        }
+
+        if self.tickets_dir.is_some() && self.tickets_webdav.is_some() {
+            anyhow::bail!("specifies both tickets_dir and [tickets_webdav]; pick one");
+        }
+
+        if let Some(fwd) = self.receipts_forward {
+            match (fwd.sendmail.is_some(), fwd.smtp_url.is_some()) {
+                (true, true) => anyhow::bail!(
+                    "[receipts_forward] specifies both `sendmail` and `smtp_url`; pick one"
+                ),
+                (false, false) => {
+                    anyhow::bail!("[receipts_forward] needs either `sendmail` or `smtp_url`")
+                }
+                _ => {}
+            }
+        }
+
+        Ok(())
+    }
+}
+
+impl Config {
+    /// Borrowed view over this config's top-level targets.
+    pub fn targets(&self) -> TargetsView<'_> {
+        TargetsView {
+            bills_dir: self.bills_dir.as_ref(),
+            parcels_dir: self.parcels_dir.as_ref(),
+            subscriptions_dir: self.subscriptions_dir.as_ref(),
+            reservations_dir: self.reservations_dir.as_ref(),
+            receipts_dir: self.receipts_dir.as_ref(),
+            receipts_webdav: self.receipts_webdav.as_ref(),
+            receipts_forward: self.receipts_forward.as_ref(),
+            tickets_dir: self.tickets_dir.as_ref(),
+            tickets_webdav: self.tickets_webdav.as_ref(),
+            events_dir: self.events_dir.as_ref(),
+            caldav: self.caldav.as_ref(),
+            karrio: self.karrio.as_ref(),
+            seventeentrack: self.seventeentrack.as_ref(),
+            firefly: self.firefly.as_ref(),
+        }
+    }
+}
+
+impl UserConfig {
+    /// Borrowed view over this user entry's targets.
+    pub fn targets(&self) -> TargetsView<'_> {
+        TargetsView {
+            bills_dir: self.bills_dir.as_ref(),
+            parcels_dir: self.parcels_dir.as_ref(),
+            subscriptions_dir: self.subscriptions_dir.as_ref(),
+            reservations_dir: self.reservations_dir.as_ref(),
+            receipts_dir: self.receipts_dir.as_ref(),
+            receipts_webdav: self.receipts_webdav.as_ref(),
+            receipts_forward: self.receipts_forward.as_ref(),
+            tickets_dir: self.tickets_dir.as_ref(),
+            tickets_webdav: self.tickets_webdav.as_ref(),
+            events_dir: self.events_dir.as_ref(),
+            caldav: self.caldav.as_ref(),
+            karrio: self.karrio.as_ref(),
+            seventeentrack: self.seventeentrack.as_ref(),
+            firefly: self.firefly.as_ref(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -250,32 +405,24 @@ impl Config {
     /// path; they override config wholesale and are validated where
     /// they're parsed.
     fn validate(&self) -> Result<()> {
-        if self.events_dir.is_some() && self.caldav.is_some() {
-            anyhow::bail!("config specifies both events_dir and [caldav]; pick one");
-        }
+        self.targets().validate()?;
 
-        let receipts_variants = self.receipts_dir.is_some() as u8
-            + self.receipts_webdav.is_some() as u8
-            + self.receipts_forward.is_some() as u8;
-        if receipts_variants > 1 {
-            anyhow::bail!(
-                "config specifies more than one of receipts_dir, [receipts_webdav], [receipts_forward]; pick one"
-            );
-        }
-
-        if self.tickets_dir.is_some() && self.tickets_webdav.is_some() {
-            anyhow::bail!("config specifies both tickets_dir and [tickets_webdav]; pick one");
-        }
-
-        if let Some(fwd) = &self.receipts_forward {
-            match (fwd.sendmail.is_some(), fwd.smtp_url.is_some()) {
-                (true, true) => anyhow::bail!(
-                    "[receipts_forward] specifies both `sendmail` and `smtp_url`; pick one"
-                ),
-                (false, false) => {
-                    anyhow::bail!("[receipts_forward] needs either `sendmail` or `smtp_url`")
+        let mut claimed: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for (idx, user) in self.users.iter().enumerate() {
+            if user.recipients.is_empty() {
+                anyhow::bail!("[[user]] entry {} lists no recipients", idx);
+            }
+            user.targets().validate().with_context(|| {
+                format!("[[user]] entry {idx} ({})", user.recipients.join(", "))
+            })?;
+            for recipient in &user.recipients {
+                let key = recipient.to_ascii_lowercase();
+                if let Some(prev) = claimed.insert(key, idx) {
+                    anyhow::bail!(
+                        "recipient {recipient:?} is claimed by both [[user]] entry {prev} and {idx}"
+                    );
                 }
-                _ => {}
             }
         }
 
@@ -588,5 +735,86 @@ to = ["receipts@example.org"]
             err.to_string().contains("either `sendmail` or `smtp_url"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn parses_user_entries() {
+        let body = r#"
+events_dir = "/srv/events"
+
+[[user]]
+recipients = ["alice@example.org", "a.lice@example.org"]
+events_dir = "/home/alice/events"
+bills_dir = "/home/alice/bills"
+
+[[user]]
+recipients = ["bob@example.org"]
+
+[user.caldav]
+url = "https://cal.example.org/bob/"
+"#;
+        let config: Config = toml::from_str(body).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.users.len(), 2);
+        assert_eq!(config.users[0].recipients.len(), 2);
+        assert_eq!(
+            config.users[0].events_dir,
+            Some(PathBuf::from("/home/alice/events"))
+        );
+        assert_eq!(
+            config.users[1].caldav.as_ref().unwrap().url,
+            "https://cal.example.org/bob/"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_duplicate_recipient_across_users() {
+        let config: Config = toml::from_str(
+            r#"
+[[user]]
+recipients = ["alice@example.org"]
+events_dir = "/a"
+
+[[user]]
+recipients = ["ALICE@example.org"]
+events_dir = "/b"
+"#,
+        )
+        .unwrap();
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("claimed by both"), "{err}");
+    }
+
+    #[test]
+    fn validate_rejects_user_without_recipients() {
+        let config: Config = toml::from_str(
+            r#"
+[[user]]
+recipients = []
+events_dir = "/a"
+"#,
+        )
+        .unwrap();
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("lists no recipients"), "{err}");
+    }
+
+    #[test]
+    fn validate_reports_conflicting_user_targets() {
+        let config: Config = toml::from_str(
+            r#"
+[[user]]
+recipients = ["alice@example.org"]
+events_dir = "/a"
+
+[user.caldav]
+url = "https://cal.example.org/"
+"#,
+        )
+        .unwrap();
+        let err = config.validate().unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("alice@example.org"), "{msg}");
+        assert!(msg.contains("events_dir and [caldav]"), "{msg}");
     }
 }

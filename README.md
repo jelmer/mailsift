@@ -292,6 +292,40 @@ The milter sees mail before the local MTA's DKIM check has run, so it
 can't enforce extractor-level `require_dkim` and skips that check. Use
 `replay`/`imap-scan` for runs that do want DKIM enforcement.
 
+#### Multi-user mode
+
+A single milter instance can serve many local mailboxes, routing each
+message to targets chosen by its envelope recipient (RCPT TO). Add a
+`[[user]]` entry per recipient to the config, each with its own targets:
+
+```toml
+# Default targets: any recipient not matched below routes here.
+events_dir = "/srv/mailsift/events"
+
+[[user]]
+recipients = ["alice@example.org", "a.lice@example.org"]
+events_dir = "/home/alice/events"
+bills_dir = "/home/alice/bills"
+
+[[user]]
+recipients = ["bob@example.org"]
+
+[user.caldav]
+url = "https://cal.example.org/bob/"
+password_file = "/etc/mailsift/bob-caldav.pass"
+```
+
+Recipient matching is case-insensitive. A recipient claimed by no
+`[[user]]` entry falls back to the top-level targets, so a config with
+no `[[user]]` entries behaves exactly as before. A message addressed to
+several users is filed once per distinct target set. The same event log
+and dedup database back every user.
+
+Each address may be claimed by at most one `[[user]]` entry; mailsift
+refuses to start otherwise. Per-user entries are config-only: the
+`--events-dir` / `--caldav-url` / etc. CLI flags override the top-level
+(default) targets, not per-user ones.
+
 ### `web`: browse extracted artifacts
 
 Build with the optional `web` feature:
