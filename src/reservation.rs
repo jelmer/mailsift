@@ -786,8 +786,9 @@ fn uid_for(
         DateTimeField::Floating(dt) => hasher.update(dt.to_string().as_bytes()),
         DateTimeField::Date(d) => hasher.update(d.to_string().as_bytes()),
     }
-    let hex = format!("{:x}", hasher.finalize());
-    format!("{prefix}-{}@mailsift", &hex[..16])
+    let digest = hasher.finalize();
+    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{prefix}-{hex}@mailsift")
 }
 
 fn render_ics(

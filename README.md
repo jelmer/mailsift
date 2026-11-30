@@ -35,14 +35,7 @@ continues.
 cargo install --path .
 ```
 
-The build needs a C toolchain (for `aws-lc-rs`) and, by default, a
-system GSSAPI library (MIT Kerberos or Heimdal). The `gssapi` feature
-gates SASL `GSSAPI` for IMAP and HTTP `Negotiate` for CalDAV; both fall
-back to basic auth. To build without Kerberos:
-
-```sh
-cargo install --path . --no-default-features
-```
+The build needs a C toolchain (for `aws-lc-rs`).
 
 `jmap-watch` needs the `jmap` feature, which is off by default:
 
@@ -71,10 +64,8 @@ url           = "https://jelmer@cal.example.org/dav/jelmer/inbox/"
 password_file = "/etc/mailsift/caldav.pass"
 ```
 
-Omit `password_file` (and `user`) to authenticate via Kerberos when the
-`gssapi` feature is built in. The username may also be embedded in the
-URL's userinfo (`https://user@host/...`); passwords in URLs are not
-accepted.
+The username may also be embedded in the URL's userinfo
+(`https://user@host/...`). Passwords in URLs are not accepted.
 
 ## Run
 
@@ -99,8 +90,7 @@ mailsift imap-scan imaps://jelmer@mail.example.org/INBOX \
 
 The URL is the whole connection spec: scheme, optional user, host,
 optional port, optional mailbox path; without a user the current OS user
-is used. With the `gssapi` feature, omit `--password-file` to
-authenticate via Kerberos. The mailbox is selected **read-only**.
+is used. The mailbox is selected **read-only**.
 
 `--extractor NAME` restricts the run to one extractor; repeat it to
 select several. Unknown names are an error rather than a silently
@@ -402,6 +392,23 @@ For the full extractor contract - manifest fields, dispatch semantics,
 artifact filenames, and how to test one - see
 [README.extractors.md](README.extractors.md).
 
+## Kerberos authentication (GSSAPI)
+
+Enable the optional `gssapi` feature to use Kerberos credentials from
+your ticket cache. The build requires a system GSSAPI library (MIT
+Kerberos or Heimdal).
+
+```sh
+cargo install --path . --features gssapi
+```
+
+- For IMAP SASL `GSSAPI` authentication, omit `--password-file` from
+  `imap-scan`.
+- For CalDAV HTTP `Negotiate` authentication, omit `password_file` and
+  `user` from `[caldav]` and leave the username out of the URL. If you
+  supply a username and password, CalDAV can fall back to HTTP Basic
+  authentication.
+
 ## Related projects
 
 Two companion dashboards consume mailsift's artifacts and infer higher-level
@@ -418,7 +425,7 @@ structure the extractors deliberately don't:
 
 ```sh
 cargo test                                  # unit + integration
-cargo test --no-default-features            # without gssapi
+cargo test --features gssapi                # with Kerberos support
 cargo clippy --all-targets
 cargo fmt
 ```
