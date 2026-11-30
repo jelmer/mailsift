@@ -123,7 +123,7 @@ fn compose(kind: Kind, dedup_key: &str) -> String {
 pub fn hash(payload: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(payload);
-    format!("{:x}", h.finalize())
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The dedup store. Cloneable, and cheap to share: it is only the

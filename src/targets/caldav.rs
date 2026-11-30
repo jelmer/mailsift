@@ -34,6 +34,7 @@ use std::sync::OnceLock;
 
 use anyhow::{Context, Result, anyhow};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use quick_xml::escape::resolve_xml_entity;
 use quick_xml::events::Event as XmlEvent;
 use quick_xml::name::{Namespace, ResolveResult};
 use quick_xml::reader::NsReader;
@@ -335,12 +336,10 @@ fn missing_property(local_name: &str, url: &str, body: &str) -> anyhow::Error {
 /// `CAL:schedule-inbox-URL` vs `C:schedule-inbox-URL`).
 fn extract_first_property_href(xml: &str, wanted: &[(&str, &str)]) -> Option<String> {
     let mut reader = NsReader::from_str(xml);
-    reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
     let mut prop_depth: u32 = 0;
     let mut in_wanted: bool = false;
     let mut current_href: Option<String> = None;
-    let mut in_href: bool = false;
 
     loop {
         match reader.read_resolved_event_into(&mut buf) {
@@ -350,16 +349,14 @@ fn extract_first_property_href(xml: &str, wanted: &[(&str, &str)]) -> Option<Str
                 let local = e.local_name();
                 if !in_wanted
                     && wanted.iter().any(|(wns, wname)| {
-                        ns_matches(&ns, wns)
-                            && local.as_ref().eq_ignore_ascii_case(wname.as_bytes())
+                        ns_matches(&ns, wns) && local.as_ref().eq_ignore_ascii_case(wname)
                     })
                 {
                     in_wanted = true;
                     prop_depth = 1;
                 } else if in_wanted {
                     prop_depth += 1;
-                    if ns_matches(&ns, "DAV:") && local.as_ref().eq_ignore_ascii_case(b"href") {
-                        in_href = true;
+                    if ns_matches(&ns, "DAV:") && local.as_ref().eq_ignore_ascii_case("href") {
                         current_href = Some(String::new());
                     }
                 }
@@ -367,22 +364,25 @@ fn extract_first_property_href(xml: &str, wanted: &[(&str, &str)]) -> Option<Str
             Ok((_, XmlEvent::Empty(_))) => {
                 // No-op for our purposes; empty elements have no text.
             }
-            Ok((_, XmlEvent::Text(t))) => {
-                if in_href
-                    && let Some(buf) = current_href.as_mut()
-                    && let Ok(s) = t.unescape()
-                {
-                    buf.push_str(s.as_ref());
+            Ok((_, XmlEvent::Text(text))) => {
+                if let Some(href) = current_href.as_mut() {
+                    href.push_str(text.as_ref());
+                }
+            }
+            Ok((_, XmlEvent::GeneralRef(reference))) => {
+                if let Some(href) = current_href.as_mut() {
+                    if let Some(ch) = reference.resolve_char_ref().ok()? {
+                        href.push(ch);
+                    } else {
+                        href.push_str(resolve_xml_entity(reference.as_ref())?);
+                    }
                 }
             }
             Ok((_, XmlEvent::End(_))) => {
-                if in_href {
-                    in_href = false;
-                    if let Some(href) = current_href.take()
-                        && !href.trim().is_empty()
-                    {
-                        return Some(href.trim().to_string());
-                    }
+                if let Some(href) = current_href.take()
+                    && !href.trim().is_empty()
+                {
+                    return Some(href.trim().to_string());
                 }
                 if in_wanted {
                     prop_depth -= 1;
@@ -405,7 +405,7 @@ fn extract_first_property_href(xml: &str, wanted: &[(&str, &str)]) -> Option<Str
 /// still meaningful in the DAV vocabulary.
 fn ns_matches(resolved: &ResolveResult<'_>, wanted: &str) -> bool {
     match resolved {
-        ResolveResult::Bound(Namespace(ns)) => ns == &wanted.as_bytes(),
+        ResolveResult::Bound(Namespace(ns)) => *ns == wanted,
         ResolveResult::Unbound => wanted == "DAV:",
         ResolveResult::Unknown(_) => false,
     }
@@ -702,6 +702,15 @@ SUMMARY:{summary}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
 </D:multistatus>"#;
         let got = extract_first_property_href(xml, &[("DAV:", "current-user-principal")]);
         assert_eq!(got.as_deref(), Some("/principals/users/jelmer/"));
+    }
+
+    #[test]
+    fn extracts_href_with_xml_references() {
+        let xml = r#"<current-user-principal xmlns="DAV:">
+            <href> /principal?a=1&amp;b=&#x32; </href>
+        </current-user-principal>"#;
+        let got = extract_first_property_href(xml, &[("DAV:", "current-user-principal")]);
+        assert_eq!(got.as_deref(), Some("/principal?a=1&b=2"));
     }
 
     #[test]
