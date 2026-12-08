@@ -8,7 +8,10 @@
 //! - the schedule inbox URL on the principal
 //!   (`CALDAV:schedule-inbox-URL`, RFC 6638),
 //! - the default calendar to file plain events into
-//!   (`CALDAV:schedule-default-calendar-URL` on the schedule inbox).
+//!   (`CALDAV:schedule-default-calendar-URL` on the schedule inbox),
+//!   unless the base URL is itself a calendar collection, in which case
+//!   plain events go there. That lets a config point mailsift at a
+//!   calendar of its own instead of the user's default one.
 //!
 //! Events are then PUT to `<collection>/<UID>.ics`, unless the event
 //! already there is a newer take on it (per `DTSTAMP`). The PUT is
@@ -201,12 +204,26 @@ impl CaldavSink {
         debug!(principal, "discovered current-user-principal");
         let schedule_inbox = self.discover_schedule_inbox(&principal).await?;
         debug!(schedule_inbox, "discovered schedule inbox");
-        let default_calendar = self.discover_default_calendar(&schedule_inbox).await?;
+        let default_calendar = if self.base_is_calendar().await? {
+            self.base_url.clone()
+        } else {
+            self.discover_default_calendar(&schedule_inbox).await?
+        };
         debug!(default_calendar, "discovered default calendar");
         Ok(Collections {
             default_calendar,
             schedule_inbox,
         })
+    }
+
+    /// Whether the configured URL is a calendar collection itself.
+    async fn base_is_calendar(&self) -> Result<bool> {
+        const BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<propfind xmlns="DAV:">
+  <prop><resourcetype/></prop>
+</propfind>"#;
+        let xml = self.propfind(&self.base_url, 0, BODY).await?;
+        Ok(resourcetype_is_calendar(&xml))
     }
 
     async fn discover_principal(&self) -> Result<String> {
@@ -334,6 +351,38 @@ fn missing_property(local_name: &str, url: &str, body: &str) -> anyhow::Error {
 /// the document with `quick_xml` so we tolerate the various capitalisations
 /// and prefix choices CalDAV servers use (e.g. `D:href`, `href`,
 /// `CAL:schedule-inbox-URL` vs `C:schedule-inbox-URL`).
+/// Whether a PROPFIND response's `DAV:resourcetype` names a
+/// `CALDAV:calendar`.
+fn resourcetype_is_calendar(xml: &str) -> bool {
+    let mut reader = NsReader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut in_resourcetype = false;
+    loop {
+        match reader.read_resolved_event_into(&mut buf) {
+            Err(_) | Ok((_, XmlEvent::Eof)) => return false,
+            Ok((ns, XmlEvent::Start(e) | XmlEvent::Empty(e))) => {
+                let local = e.local_name();
+                if ns_matches(&ns, "DAV:") && local.as_ref().eq_ignore_ascii_case("resourcetype") {
+                    in_resourcetype = true;
+                } else if in_resourcetype
+                    && ns_matches(&ns, "urn:ietf:params:xml:ns:caldav")
+                    && local.as_ref().eq_ignore_ascii_case("calendar")
+                {
+                    return true;
+                }
+            }
+            Ok((ns, XmlEvent::End(e)))
+                if ns_matches(&ns, "DAV:")
+                    && e.local_name().as_ref().eq_ignore_ascii_case("resourcetype") =>
+            {
+                in_resourcetype = false;
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
+}
+
 fn extract_first_property_href(xml: &str, wanted: &[(&str, &str)]) -> Option<String> {
     let mut reader = NsReader::from_str(xml);
     let mut buf = Vec::new();
@@ -757,6 +806,26 @@ SUMMARY:{summary}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
             &[("urn:ietf:params:xml:ns:caldav", "schedule-inbox-URL")],
         );
         assert_eq!(got.as_deref(), Some("/calendars/jelmer/inbox/"));
+    }
+
+    #[test]
+    fn resourcetype_calendar_is_recognised() {
+        let calendar = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:response>
+    <D:href>/calendars/jelmer/mailsift/</D:href>
+    <D:propstat>
+      <D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype></D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>"#;
+        assert!(resourcetype_is_calendar(calendar));
+        let home = calendar.replace("<C:calendar/>", "");
+        assert!(!resourcetype_is_calendar(&home));
+        // A calendar element outside resourcetype doesn't count.
+        let elsewhere = home.replace("<D:prop>", "<D:prop><C:calendar/>");
+        assert!(!resourcetype_is_calendar(&elsewhere));
     }
 
     #[test]
