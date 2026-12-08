@@ -204,16 +204,22 @@ fn move_target<'r>(filed: &[Kind], rules: &'r [(Kind, String)]) -> Option<&'r st
         .map(|(_, mailbox)| mailbox.as_str())
 }
 
+/// Whether the scan will move messages, and so needs the mailbox
+/// read-write.
+fn moves_messages(config: &ImapScanConfig<'_>) -> bool {
+    !config.move_to.is_empty() && !config.dry_run
+}
+
 /// SELECT (read-write) when messages will be moved, otherwise EXAMINE.
 #[allow(clippy::result_large_err)] // imap::Error, as returned by examine/select themselves
 fn open_mailbox(
     session: &mut Session<imap::Connection>,
     config: &ImapScanConfig<'_>,
 ) -> imap::error::Result<imap::types::Mailbox> {
-    if config.move_to.is_empty() || config.dry_run {
-        session.examine(config.mailbox)
-    } else {
+    if moves_messages(config) {
         session.select(config.mailbox)
+    } else {
+        session.examine(config.mailbox)
     }
 }
 
@@ -246,11 +252,19 @@ pub fn run(config: ImapScanConfig<'_>) -> Result<()> {
             return Err(anyhow::Error::new(e).context(format!("EXAMINE {}", config.mailbox)));
         }
     };
-    info!(
-        mailbox = config.mailbox,
-        exists = mbox.exists,
-        "selected (read-only)"
-    );
+    if moves_messages(&config) {
+        info!(
+            mailbox = config.mailbox,
+            exists = mbox.exists,
+            "selected (read-write: filed messages are moved)"
+        );
+    } else {
+        info!(
+            mailbox = config.mailbox,
+            exists = mbox.exists,
+            "selected (read-only)"
+        );
+    }
 
     let uid_validity = mbox.uid_validity;
     if config.cursor_file.is_some() && uid_validity.is_none() {
