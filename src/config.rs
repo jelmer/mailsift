@@ -88,6 +88,13 @@ pub struct Config {
     /// the inner mail's own `Authentication-Results` header.
     #[serde(default)]
     pub trusted_forwarders: Vec<String>,
+    /// `imap-scan` only: move each message into a mailbox chosen by
+    /// what was filed from it, e.g. `parcel = "Packages"`. Keys are
+    /// artifact kinds; a message that produced several goes by the
+    /// first in `imap_scan::MOVE_PRIORITY`. Messages that produced
+    /// nothing stay put. Setting this opens the mailbox read-write.
+    #[serde(default)]
+    pub imap_move: std::collections::BTreeMap<crate::artifacts::Kind, String>,
 }
 
 #[derive(Debug, Deserialize)]

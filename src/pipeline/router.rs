@@ -71,6 +71,25 @@ impl Summary {
         self.counts.is_empty()
     }
 
+    /// The artifact kinds filed for this message, each once.
+    pub(super) fn kinds(&self) -> Vec<Kind> {
+        const BY_INDEX: [Kind; 7] = [
+            Kind::Event,
+            Kind::Bill,
+            Kind::Parcel,
+            Kind::Receipt,
+            Kind::Ticket,
+            Kind::Subscription,
+            Kind::Reservation,
+        ];
+        BY_INDEX
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.counts.values().any(|c| c[*i] > 0))
+            .map(|(_, kind)| *kind)
+            .collect()
+    }
+
     /// Render as e.g. `easyjet=2 events, ns=1 bill + 1 event`.
     pub(super) fn render(&self) -> String {
         let mut out = String::new();

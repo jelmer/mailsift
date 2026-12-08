@@ -184,7 +184,7 @@ async fn handle_eom(cx: &mut EomContext<MessageState>, config: Arc<MilterConfig>
     });
 
     match tokio::time::timeout(deadline, work).await {
-        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Ok(_))) => {}
         Ok(Ok(Err(e))) => warn!(error = format!("{e:#}"), "pipeline failed"),
         Ok(Err(e)) => warn!(error = %e, "pipeline task panicked"),
         Err(_) => warn!(

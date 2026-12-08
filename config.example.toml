@@ -79,6 +79,21 @@ reservations_dir = "/home/jelmer/Documents/reservations"
 # otherwise flows through the normal pipeline against the outer envelope.
 # trusted_forwarders = ["joe@example.com"]
 
+# imap-scan only: after filing, move the message into a mailbox chosen
+# by what was filed from it. Keys are artifact kinds (event, reservation,
+# bill, parcel, receipt, ticket, subscription); a message that produced
+# several goes by the first of ticket, reservation, event, parcel, bill,
+# receipt, subscription that has an entry. Messages that produced
+# nothing stay put. The mailbox is then opened read-write; --dry-run
+# only logs what would move. Leave `event` out to keep forwarded
+# invitations in the inbox.
+# [imap_move]
+# parcel = "Packages"
+# reservation = "Travel"
+# ticket = "Travel"
+# receipt = "Receipts"
+# bill = "Receipts"
+
 # CalDAV server for `event` artifacts. Mutually exclusive with
 # events_dir. The username can be embedded in the URL
 # (https://jelmer@cal.example.org/) or supplied separately as `user`.

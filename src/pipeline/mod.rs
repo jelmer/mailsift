@@ -363,6 +363,9 @@ fn artifact_records(a: &Artifact) -> Result<Vec<ProducedRecord>> {
 /// single rollup INFO line emitted when at least one artifact is
 /// successfully filed, so the user can correlate output back to a
 /// specific message.
+///
+/// Returns the artifact kinds filed (or, with `dry_run`, that would
+/// have been), so a caller can act on the message afterwards.
 pub fn run(
     raw: &[u8],
     source: &str,
@@ -371,7 +374,7 @@ pub fn run(
     dkim_policy: DkimPolicy,
     dry_run: bool,
     mut explain: Option<&mut Vec<ExplainRecord>>,
-) -> Result<()> {
+) -> Result<Vec<Kind>> {
     let PipelineTargets {
         event_sink,
         bills_dir,
@@ -395,12 +398,12 @@ pub fn run(
             limit = MAX_MESSAGE_BYTES,
             "skipping oversized message; exceeds MAX_MESSAGE_BYTES"
         );
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     if extractors.is_empty() {
         warn!("no extractors configured; nothing to do");
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     // The outer message's ID even when a trusted forward is unwrapped
@@ -896,7 +899,7 @@ pub fn run(
         }
     }
 
-    Ok(())
+    Ok(summary.kinds())
 }
 
 /// The message's `Message-ID`, unless it has none (or an empty one).

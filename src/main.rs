@@ -1673,7 +1673,7 @@ fn run() -> Result<()> {
             if explain {
                 print_explain(&extractors, &explain_buf);
             }
-            result
+            result.map(|_| ())
         }
         Command::ImapScan(args) => {
             let ImapScanArgs {
@@ -1793,6 +1793,7 @@ fn run() -> Result<()> {
                 watch,
                 cursor_file: cursor_file.as_ref(),
                 rescan,
+                move_to: &imap_scan::move_rules(&config.imap_move),
             })
         }
         Command::ImapAuth(args) => run_imap_auth(args, runtime.handle()),

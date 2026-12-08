@@ -13,6 +13,7 @@
 //!
 //! [RFC 2177]: https://tools.ietf.org/html/rfc2177
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -26,6 +27,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
 use tracing::{debug, info, warn};
 
+use crate::artifacts::Kind;
 use crate::extractor::BodyParts;
 use crate::pipeline::{self, PipelineTargets};
 
@@ -167,6 +169,52 @@ pub struct ImapScanConfig<'a> {
     /// Ignore the saved position and scan the whole mailbox; it is
     /// still saved afterwards.
     pub rescan: bool,
+    /// Where to move a message after filing, by artifact kind, in
+    /// priority order (see [`move_rules`]). Empty leaves every message
+    /// where it is and keeps the mailbox read-only.
+    pub move_to: &'a [(Kind, String)],
+}
+
+/// Which kind decides the folder when one message produced several:
+/// what the message is mainly about comes first, so a booking with its
+/// ticket attached is travel and an order mail with tracking a parcel.
+pub const MOVE_PRIORITY: [Kind; 7] = [
+    Kind::Ticket,
+    Kind::Reservation,
+    Kind::Event,
+    Kind::Parcel,
+    Kind::Bill,
+    Kind::Receipt,
+    Kind::Subscription,
+];
+
+/// The configured `imap_move` table as rules in [`MOVE_PRIORITY`] order.
+pub fn move_rules(table: &BTreeMap<Kind, String>) -> Vec<(Kind, String)> {
+    MOVE_PRIORITY
+        .iter()
+        .filter_map(|kind| table.get(kind).map(|mailbox| (*kind, mailbox.clone())))
+        .collect()
+}
+
+/// The mailbox a message that produced `filed` should move to, if any.
+fn move_target<'r>(filed: &[Kind], rules: &'r [(Kind, String)]) -> Option<&'r str> {
+    rules
+        .iter()
+        .find(|(kind, _)| filed.contains(kind))
+        .map(|(_, mailbox)| mailbox.as_str())
+}
+
+/// SELECT (read-write) when messages will be moved, otherwise EXAMINE.
+#[allow(clippy::result_large_err)] // imap::Error, as returned by examine/select themselves
+fn open_mailbox(
+    session: &mut Session<imap::Connection>,
+    config: &ImapScanConfig<'_>,
+) -> imap::error::Result<imap::types::Mailbox> {
+    if config.move_to.is_empty() || config.dry_run {
+        session.examine(config.mailbox)
+    } else {
+        session.select(config.mailbox)
+    }
 }
 
 pub fn run(config: ImapScanConfig<'_>) -> Result<()> {
@@ -183,7 +231,7 @@ pub fn run(config: ImapScanConfig<'_>) -> Result<()> {
     }
 
     let mut session = connect_and_authenticate(&config)?;
-    let mbox = match session.examine(config.mailbox) {
+    let mbox = match open_mailbox(&mut session, &config) {
         Ok(mbox) => mbox,
         // A NO response to EXAMINE means the server refused to select the
         // mailbox; for a mailbox the user named, that is almost always
@@ -874,26 +922,60 @@ fn fetch_and_process(
 
     let processed = messages.len();
 
-    messages.par_iter().for_each(|(uid, received_at, body)| {
-        debug!(uid, size = body.len(), "processing");
-        let source = format!("UID {uid}");
-        let result = pipeline::run(
-            body,
-            &source,
-            config.extractors,
-            config.targets,
-            pipeline::DkimPolicy::Enforce {
-                received_at: *received_at,
-            },
-            config.dry_run,
-            None,
-        );
-        if let Err(e) = result {
-            warn!(uid = *uid, error = format!("{e:#}"), "pipeline failed");
-        }
-        pb.inc(1);
-    });
+    let filed: Vec<(u32, Vec<Kind>)> = messages
+        .par_iter()
+        .map(|(uid, received_at, body)| {
+            debug!(uid, size = body.len(), "processing");
+            let source = format!("UID {uid}");
+            let result = pipeline::run(
+                body,
+                &source,
+                config.extractors,
+                config.targets,
+                pipeline::DkimPolicy::Enforce {
+                    received_at: *received_at,
+                },
+                config.dry_run,
+                None,
+            );
+            let kinds = result.unwrap_or_else(|e| {
+                warn!(uid = *uid, error = format!("{e:#}"), "pipeline failed");
+                Vec::new()
+            });
+            pb.inc(1);
+            (*uid, kinds)
+        })
+        .collect();
+    move_filed(session, &filed, config);
     Ok(processed)
+}
+
+/// Move each message that produced something into its `move_to`
+/// mailbox, one UID MOVE per mailbox. A failed move only warns: the
+/// message stays where it was and its artifacts are already filed.
+fn move_filed(
+    session: &mut Session<imap::Connection>,
+    filed: &[(u32, Vec<Kind>)],
+    config: &ImapScanConfig<'_>,
+) {
+    let mut by_mailbox: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
+    for (uid, kinds) in filed {
+        if let Some(mailbox) = move_target(kinds, config.move_to) {
+            by_mailbox.entry(mailbox).or_default().push(*uid);
+        }
+    }
+    for (mailbox, mut uids) in by_mailbox {
+        uids.sort_unstable();
+        let set = uid_set(&uids);
+        if config.dry_run {
+            info!(mailbox, uids = %set, "[dry-run] would move");
+        } else {
+            match session.uid_mv(&set, mailbox) {
+                Ok(()) => info!(mailbox, uids = %set, "moved"),
+                Err(e) => warn!(mailbox, uids = %set, error = %e, "move failed; left in place"),
+            }
+        }
+    }
 }
 
 /// Maximum backoff between failed reconnect attempts. Capped so a
@@ -1145,8 +1227,7 @@ fn reselect(
     config: &ImapScanConfig<'_>,
     previous: Option<u32>,
 ) -> Result<Option<u32>> {
-    let mbox = session
-        .examine(config.mailbox)
+    let mbox = open_mailbox(session, config)
         .with_context(|| format!("EXAMINE {} after reconnect", config.mailbox))?;
     if let (Some(prev), Some(now)) = (previous, mbox.uid_validity)
         && prev != now
@@ -1344,6 +1425,31 @@ fn uid_set(sorted: &[u32]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn move_target_picks_the_highest_priority_kind_configured() {
+        let table: BTreeMap<Kind, String> = toml::from_str::<crate::config::Config>(
+            "[imap_move]\nparcel = \"Packages\"\nreservation = \"Travel\"\nevent = \"Travel\"\nreceipt = \"Receipts\"\n",
+        )
+        .unwrap()
+        .imap_move;
+        let rules = move_rules(&table);
+        assert_eq!(move_target(&[Kind::Parcel], &rules), Some("Packages"));
+        // An order mail with tracking is a parcel, not a receipt.
+        assert_eq!(
+            move_target(&[Kind::Receipt, Kind::Parcel], &rules),
+            Some("Packages")
+        );
+        // A booking is travel even when it also files an event.
+        assert_eq!(
+            move_target(&[Kind::Event, Kind::Reservation], &rules),
+            Some("Travel")
+        );
+        // Kinds without a rule, and messages that produced nothing, stay put.
+        assert_eq!(move_target(&[Kind::Bill], &rules), None);
+        assert_eq!(move_target(&[], &rules), None);
+        assert_eq!(move_target(&[Kind::Parcel], &[]), None);
+    }
 
     #[test]
     fn search_query_default() {
