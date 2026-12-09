@@ -37,7 +37,7 @@ use crate::pipeline::{self, PipelineTargets};
 /// than response size here.
 const PREFILTER_BATCH: usize = 500;
 
-/// How many full messages go into one `UID FETCH RFC822`. Each body is
+/// How many full messages go into one `UID FETCH BODY.PEEK[]`. Each body is
 /// buffered in full before processing starts, so this stays small.
 const BODY_BATCH: usize = 50;
 
@@ -907,8 +907,11 @@ fn fetch_and_process(
     pb: &ProgressBar,
 ) -> Result<usize> {
     let set = uid_set(uids);
+    // BODY.PEEK[], not RFC822: when the mailbox is opened read-write
+    // (to move filed messages), RFC822 would set \Seen on every
+    // message scanned.
     let fetched = session
-        .uid_fetch(&set, "(RFC822 INTERNALDATE)")
+        .uid_fetch(&set, "(BODY.PEEK[] INTERNALDATE)")
         .with_context(|| format!("UID FETCH {set}"))?;
 
     // Copy each message's body out of the IMAP buffer so we can
@@ -925,7 +928,7 @@ fn fetch_and_process(
             continue;
         };
         let Some(body) = message.body() else {
-            warn!(uid, "message has no RFC822 body");
+            warn!(uid, "message has no body");
             pb.inc(1);
             continue;
         };
