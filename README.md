@@ -67,6 +67,12 @@ password_file = "/etc/mailsift/caldav.pass"
 The username may also be embedded in the URL's userinfo
 (`https://user@host/...`). Passwords in URLs are not accepted.
 
+Plain events go to the user's default calendar, found by discovery from
+the URL. If the URL is itself a calendar collection, they go into that
+calendar instead, so mailsift can keep its events in a calendar of their
+own. Scheduling requests (`METHOD:REQUEST`) go to the schedule inbox
+either way.
+
 ## Run
 
 Three modes:
