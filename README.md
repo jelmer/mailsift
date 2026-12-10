@@ -71,7 +71,10 @@ Plain events go to the user's default calendar, found by discovery from
 the URL. If the URL is itself a calendar collection, they go into that
 calendar instead, so mailsift can keep its events in a calendar of their
 own. Scheduling requests (`METHOD:REQUEST`) go to the schedule inbox
-either way.
+either way. Changing the URL doesn't move events filed before, and the
+dedup store won't send unchanged ones again: scan again with
+`--no-dedup` (plus `--rescan` for an `imap-scan --watch` that keeps
+its position) to copy them over.
 
 ## Run
 

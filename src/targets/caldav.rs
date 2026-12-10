@@ -63,6 +63,7 @@ const UID_PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
 /// the sink is never used.
 #[derive(Debug, Clone)]
 struct Collections {
+    /// The configured URL when it is a calendar, else
     /// `CALDAV:schedule-default-calendar-URL`. Plain VEVENTs land here.
     default_calendar: String,
     /// `CALDAV:schedule-inbox-URL`. iMIP scheduling messages land here.
@@ -205,6 +206,7 @@ impl CaldavSink {
         let schedule_inbox = self.discover_schedule_inbox(&principal).await?;
         debug!(schedule_inbox, "discovered schedule inbox");
         let default_calendar = if base_is_calendar {
+            info!(calendar = %self.base_url, "the CalDAV URL is a calendar; filing events there");
             self.base_url.clone()
         } else {
             self.discover_default_calendar(&schedule_inbox).await?
@@ -408,12 +410,6 @@ fn extract_first_property_href(xml: &str, wanted: &[(&str, &str)]) -> Option<Str
     }
 }
 
-/// `true` when a quick-xml resolved namespace matches `wanted` (URI form
-/// like `"DAV:"` or `"urn:ietf:params:xml:ns:caldav"`). Treats
-/// [`ResolveResult::Unbound`] as a match for `"DAV:"` only; CalDAV
-/// responses commonly omit a default-namespace declaration on `<href>`
-/// despite the root carrying `xmlns="DAV:"`, but the local name is
-/// still meaningful in the DAV vocabulary.
 /// Whether a PROPFIND response's `DAV:resourcetype` names a
 /// `CALDAV:calendar`. A malformed response is an error, not `false`:
 /// `false` files events into the user's default calendar instead.
@@ -452,6 +448,12 @@ fn resourcetype_is_calendar(xml: &str) -> Result<bool> {
     }
 }
 
+/// `true` when a quick-xml resolved namespace matches `wanted` (URI form
+/// like `"DAV:"` or `"urn:ietf:params:xml:ns:caldav"`). Treats
+/// [`ResolveResult::Unbound`] as a match for `"DAV:"` only; CalDAV
+/// responses commonly omit a default-namespace declaration on `<href>`
+/// despite the root carrying `xmlns="DAV:"`, but the local name is
+/// still meaningful in the DAV vocabulary.
 fn ns_matches(resolved: &ResolveResult<'_>, wanted: &str) -> bool {
     match resolved {
         ResolveResult::Bound(Namespace(ns)) => *ns == wanted,
