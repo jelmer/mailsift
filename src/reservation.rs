@@ -15,7 +15,8 @@ use std::fmt;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, Offset, TimeZone, Utc};
+use chrono_tz::Tz;
 use icalendar::{Calendar, Component, DatePerhapsTime, Event, EventLike, EventStatus};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -70,6 +71,19 @@ struct ReservationId {
 }
 
 impl ReservationId {
+    /// The booking reference: the first of reservationNumber,
+    /// reservationId and identifier that isn't blank.
+    fn reference(&self) -> Option<&str> {
+        [
+            &self.reservation_number,
+            &self.reservation_id,
+            &self.identifier,
+        ]
+        .into_iter()
+        .filter_map(|v| v.as_deref().map(str::trim))
+        .find(|v| !v.is_empty())
+    }
+
     fn is_cancelled(&self) -> bool {
         self.reservation_status
             .as_deref()
@@ -107,6 +121,13 @@ struct Flight {
     flight_number: Option<String>,
     #[serde(default)]
     airline: Option<Airline>,
+    /// schema.org's `Flight` has both; some airlines (Alaska) send only
+    /// `provider`. A separate field, not an alias: with an alias, a
+    /// flight carrying both is a duplicate-field error.
+    /// Kept as raw JSON: senders also give a bare name here
+    /// (`"provider": "Alaska Airlines"`), which mustn't fail the parse.
+    #[serde(default)]
+    provider: Option<serde_json::Value>,
     #[serde(default)]
     departure_airport: Option<Place>,
     #[serde(default)]
@@ -336,7 +357,7 @@ impl Address {
 ///   timeZone=..., style=...)` wrapper; the year is two digits and
 ///   we treat it as `20YY` (Tebi appeared after the millennium and
 ///   there's no graceful way to disambiguate)
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum DateTimeField {
     Zoned(DateTime<FixedOffset>),
     Floating(NaiveDateTime),
@@ -460,20 +481,35 @@ pub fn convert_file(path: &Path) -> Result<Vec<SingleEvent>> {
 /// `Unknown` types or for cases where the required date/time isn't
 /// parseable.
 fn render(r: Reservation) -> Option<SingleEvent> {
+    // A flight's departure as given, before it is read in the airport's
+    // zone: the fallback UID hashes this, so it stays what it was.
+    let mut uid_time = None;
     let (prefix, summary, dtstart, dtend, location, id, leg) = match r {
         Reservation::Flight(f) => {
             let leg = flight_leg_code(&f.reservation_for);
             let summary = flight_summary(&f.reservation_for);
             let dep_label = airport_label(f.reservation_for.departure_airport.as_ref());
-            (
-                "flight",
-                summary,
-                f.reservation_for.departure_time,
-                f.reservation_for.arrival_time,
-                dep_label,
-                f.id,
-                leg,
-            )
+            let mut dep_tz = airport_time_zone(f.reservation_for.departure_airport.as_ref());
+            let mut arr_tz = airport_time_zone(f.reservation_for.arrival_airport.as_ref());
+            // Zone both ends or neither: a UTC start with a floating end
+            // is invalid (RFC 5545) and can read as ending before it starts.
+            if f.reservation_for.arrival_time.is_some() && (dep_tz.is_none() || arr_tz.is_none()) {
+                (dep_tz, arr_tz) = (None, None);
+            }
+            let fix_offsets = airline_code(&f.reservation_for)
+                .is_some_and(|code| LOCAL_CLOCK_AIRLINES.contains(&code));
+            uid_time = Some(f.reservation_for.departure_time.clone());
+            let departure =
+                in_airport_zone(f.reservation_for.departure_time, dep_tz, fix_offsets, None);
+            let not_before = match &departure {
+                DateTimeField::Zoned(dt) => Some(*dt),
+                _ => None,
+            };
+            let arrival = f
+                .reservation_for
+                .arrival_time
+                .map(|t| in_airport_zone(t, arr_tz, fix_offsets, not_before));
+            ("flight", summary, departure, arrival, dep_label, f.id, leg)
         }
         Reservation::Train(t) => line_event("Train", t),
         Reservation::Bus(b) => line_event("Bus", b),
@@ -585,7 +621,13 @@ fn render(r: Reservation) -> Option<SingleEvent> {
         Reservation::Unknown => return None,
     };
 
-    let uid = uid_for(prefix, &id, leg.as_deref(), &summary, &dtstart);
+    let uid = uid_for(
+        prefix,
+        &id,
+        leg.as_deref(),
+        &summary,
+        uid_time.as_ref().unwrap_or(&dtstart),
+    );
     // The event keeps its UID so it replaces the booked one. Not every
     // client shows STATUS, so the summary says it too.
     let cancelled = id.is_cancelled();
@@ -594,6 +636,13 @@ fn render(r: Reservation) -> Option<SingleEvent> {
     } else {
         summary
     };
+    // The booking reference is what a traveller reads out at check-in, so
+    // flights show it. Other kinds are left out: a restaurant's
+    // "reservation number" can be an internal UUID (Tebi).
+    let description = (prefix == "flight")
+        .then(|| id.reference())
+        .flatten()
+        .map(|code| format!("Confirmation: {code}"));
     let body = render_ics(
         &uid,
         &dtstart,
@@ -601,6 +650,7 @@ fn render(r: Reservation) -> Option<SingleEvent> {
         &summary,
         location.as_deref(),
         cancelled,
+        description.as_deref(),
     );
     Some(SingleEvent {
         uid,
@@ -657,14 +707,25 @@ pub fn leg_number(value: &serde_json::Value) -> Option<String> {
     }
 }
 
+/// The operating airline's IATA code, from `airline` or else `provider`.
+fn airline_code(f: &Flight) -> Option<&str> {
+    let provider = f
+        .provider
+        .as_ref()
+        .and_then(|p| p.get("iataCode")?.as_str());
+    [
+        f.airline.as_ref().and_then(|a| a.iata_code.as_deref()),
+        provider,
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|code| !code.is_empty())
+}
+
 fn flight_leg_code(f: &Flight) -> Option<String> {
     let flight_no = f.flight_number.as_deref().unwrap_or("").trim();
-    let airline_code = f
-        .airline
-        .as_ref()
-        .and_then(|a| a.iata_code.as_deref())
-        .unwrap_or("")
-        .trim();
+    let airline_code = airline_code(f).unwrap_or("");
     let code = format!("{airline_code}{flight_no}");
     (!code.is_empty()).then_some(code)
 }
@@ -718,6 +779,64 @@ fn line_event(
     )
 }
 
+/// The airport's time zone, from its IATA code (or, like the label, the
+/// identifier standing in for it).
+fn airport_time_zone(place: Option<&Place>) -> Option<Tz> {
+    let place = place?;
+    [place.iata_code.as_deref(), place.identifier.as_deref()]
+        .into_iter()
+        .flatten()
+        .find_map(crate::airports::time_zone)
+}
+
+/// Airlines whose markup copies each airport's local clock time but not
+/// its offset: Alaska stamps a Hawaii departure with -07:00 and keeps
+/// summer offsets after the DST change. Only for these is an offset
+/// that disagrees with the airport taken to be wrong; from anyone else
+/// it may be a correct instant written in another zone.
+const LOCAL_CLOCK_AIRLINES: &[&str] = &["AS"];
+
+/// A flight time read in its airport's time zone.
+///
+/// Airlines print departure and arrival times in each airport's local
+/// time. A floating time gets the airport's zone. With `fix_offsets`
+/// (see [`LOCAL_CLOCK_AIRLINES`]), a time whose offset is not the
+/// airport's at that moment is read as a clock time in the airport's
+/// zone too, unless the offset is UTC, which is how a sender states an
+/// exact instant. A clock time inside a spring-forward gap is left
+/// alone; one in the repeated hour of a fall-back takes the first
+/// reading not before `not_before` (the departure, for an arrival).
+fn in_airport_zone(
+    t: DateTimeField,
+    tz: Option<Tz>,
+    fix_offsets: bool,
+    not_before: Option<DateTime<FixedOffset>>,
+) -> DateTimeField {
+    let Some(tz) = tz else { return t };
+    let wall = match &t {
+        DateTimeField::Zoned(_) if !fix_offsets => return t,
+        DateTimeField::Zoned(dt) if dt.offset().local_minus_utc() == 0 => return t,
+        DateTimeField::Zoned(dt) if dt.with_timezone(&tz).offset().fix() == *dt.offset() => {
+            return t;
+        }
+        DateTimeField::Zoned(dt) => dt.naive_local(),
+        DateTimeField::Floating(dt) => *dt,
+        DateTimeField::Date(_) => return t,
+    };
+    let local = match tz.from_local_datetime(&wall) {
+        chrono::LocalResult::Single(local) => local,
+        chrono::LocalResult::Ambiguous(first, second) => {
+            if not_before.is_some_and(|min| first <= min) {
+                second
+            } else {
+                first
+            }
+        }
+        chrono::LocalResult::None => return t,
+    };
+    DateTimeField::Zoned(local.fixed_offset())
+}
+
 fn airport_label(place: Option<&Place>) -> Option<String> {
     let place = place?;
     let code = place
@@ -725,7 +844,11 @@ fn airport_label(place: Option<&Place>) -> Option<String> {
         .as_deref()
         .or(place.identifier.as_deref())
         .map(str::to_string);
-    let name = place.name.clone();
+    // Some senders repeat the code as the name ("HNL (HNL)").
+    let name = place.name.clone().filter(|n| {
+        code.as_deref()
+            .is_none_or(|c| !n.trim().eq_ignore_ascii_case(c))
+    });
     match (code, name) {
         (Some(c), Some(n)) => Some(format!("{c} ({n})")),
         (Some(c), None) => Some(c),
@@ -758,14 +881,7 @@ fn uid_for(
     summary: &str,
     dtstart: &DateTimeField,
 ) -> String {
-    if let Some(value) = id
-        .reservation_number
-        .as_deref()
-        .or(id.reservation_id.as_deref())
-        .or(id.identifier.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(value) = id.reference() {
         // Legs of one booking (a return flight, a multi-hop train) all
         // share the reservation reference; append the flight number,
         // train number, ... so each leg gets its own UID and doesn't
@@ -798,6 +914,7 @@ fn render_ics(
     summary: &str,
     location: Option<&str>,
     cancelled: bool,
+    description: Option<&str>,
 ) -> String {
     let mut event = Event::new();
     if cancelled {
@@ -815,6 +932,9 @@ fn render_ics(
     }
     if let Some(loc) = location {
         event.location(loc);
+    }
+    if let Some(text) = description {
+        event.description(text);
     }
     let mut calendar = Calendar::new();
     calendar.push(event.done());
@@ -962,6 +1082,128 @@ mod tests {
              END:VEVENT\r\n\
              END:VCALENDAR\r\n",
         );
+    }
+
+    #[test]
+    fn flight_offsets_that_disagree_with_the_airport_are_read_in_its_zone() {
+        // Shaped like Alaska Airlines' markup: the clock times are the
+        // airports' local times, the offsets are not (a Honolulu departure
+        // stamped -07:00, a Los Angeles arrival stamped -10:00), and the
+        // airline is under `provider` with the code repeated as the name.
+        let v = json!({
+            "@type": "FlightReservation",
+            "reservationId": "ABC123",
+            "reservationFor": {
+                "@type": "Flight",
+                "flightNumber": "100",
+                "provider": {"@type": "Airline", "name": "Alaska Airlines", "iataCode": "AS"},
+                "departureAirport": {"@type": "Airport", "name": "HNL", "iataCode": "HNL"},
+                "arrivalAirport": {"@type": "Airport", "name": "LAX", "iataCode": "LAX"},
+                "departureTime": "2026-11-03T14:07:00-07:00",
+                "arrivalTime": "2026-11-03T21:56:00-10:00"
+            }
+        });
+        let ev = first(convert(&v).unwrap());
+        assert_eq!(ev.uid, "flight-ABC123-AS100@mailsift");
+        assert!(
+            ev.body.contains("SUMMARY:Flight AS100: HNL -> LAX"),
+            "{}",
+            ev.body
+        );
+        // 14:07 in Honolulu (-10:00), 21:56 in Los Angeles (-08:00 in November).
+        assert!(ev.body.contains("DTSTART:20261104T000700Z"), "{}", ev.body);
+        assert!(ev.body.contains("DTEND:20261104T055600Z"), "{}", ev.body);
+        assert!(
+            ev.body.contains("DESCRIPTION:Confirmation: ABC123"),
+            "{}",
+            ev.body
+        );
+    }
+
+    #[test]
+    fn flight_summer_offset_after_the_dst_change_is_corrected() {
+        let v = json!({
+            "@type": "FlightReservation",
+            "reservationNumber": "ABC123",
+            "reservationFor": {
+                "@type": "Flight",
+                "flightNumber": "200",
+                "airline": {"iataCode": "AS"},
+                "departureAirport": {"iataCode": "LAX"},
+                "arrivalAirport": {"iataCode": "HNL"},
+                // Los Angeles is on -08:00 by 8 November.
+                "departureTime": "2026-11-08T08:00:00-07:00",
+                "arrivalTime": "2026-11-08T11:54:00-10:00"
+            }
+        });
+        let ev = first(convert(&v).unwrap());
+        assert!(ev.body.contains("DTSTART:20261108T160000Z"), "{}", ev.body);
+        assert!(ev.body.contains("DTEND:20261108T215400Z"), "{}", ev.body);
+    }
+
+    #[test]
+    fn floating_flight_times_get_the_airport_zone_and_utc_is_left_alone() {
+        let v = json!([
+            {
+                "@type": "FlightReservation",
+                "reservationNumber": "AAA",
+                "reservationFor": {
+                    "@type": "Flight",
+                    "flightNumber": "1",
+                    "airline": {"iataCode": "XA"},
+                    "departureAirport": {"iataCode": "HNL"},
+                    "arrivalAirport": {"iataCode": "LAX"},
+                    "departureTime": "2026-07-20T10:00:00",
+                    "arrivalTime": "2026-07-20T18:30:00"
+                }
+            },
+            {
+                "@type": "FlightReservation",
+                "reservationNumber": "BBB",
+                "reservationFor": {
+                    "@type": "Flight",
+                    "flightNumber": "2",
+                    "airline": {"iataCode": "XA"},
+                    "departureAirport": {"iataCode": "HNL"},
+                    "arrivalAirport": {"iataCode": "LAX"},
+                    "departureTime": "2026-07-20T20:00:00Z"
+                }
+            }
+        ]);
+        let events = convert(&v).unwrap();
+        assert!(
+            events[0].body.contains("DTSTART:20260720T200000Z"),
+            "{}",
+            events[0].body
+        );
+        // 18:30 in Los Angeles is -07:00 in July.
+        assert!(
+            events[0].body.contains("DTEND:20260721T013000Z"),
+            "{}",
+            events[0].body
+        );
+        assert!(
+            events[1].body.contains("DTSTART:20260720T200000Z"),
+            "{}",
+            events[1].body
+        );
+    }
+
+    #[test]
+    fn flight_from_an_unknown_airport_keeps_its_offset() {
+        let v = json!({
+            "@type": "FlightReservation",
+            "reservationNumber": "ABC123",
+            "reservationFor": {
+                "@type": "Flight",
+                "flightNumber": "300",
+                "airline": {"iataCode": "XA"},
+                "departureAirport": {"name": "Somewhere"},
+                "departureTime": "2026-07-20T10:00:00-07:00"
+            }
+        });
+        let ev = first(convert(&v).unwrap());
+        assert!(ev.body.contains("DTSTART:20260720T170000Z"), "{}", ev.body);
     }
 
     #[test]
@@ -1208,5 +1450,127 @@ mod tests {
             "got: {}",
             ev.body
         );
+    }
+
+    fn flight(extra: serde_json::Value) -> serde_json::Value {
+        let mut v = json!({
+            "@type": "FlightReservation",
+            "reservationNumber": "ABC123",
+            "reservationFor": {
+                "@type": "Flight",
+                "flightNumber": "1",
+                "airline": {"iataCode": "XA"},
+                "departureAirport": {"iataCode": "LAX"},
+                "arrivalAirport": {"iataCode": "JFK"},
+                "departureTime": "2026-07-20T08:00:00-07:00",
+                "arrivalTime": "2026-07-20T15:30:00-07:00"
+            }
+        });
+        for (k, val) in extra.as_object().unwrap() {
+            if k == "reservationFor" {
+                for (fk, fv) in val.as_object().unwrap() {
+                    v["reservationFor"][fk] = fv.clone();
+                }
+            } else {
+                v[k] = val.clone();
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn a_flight_with_both_airline_and_provider_parses() {
+        let v =
+            flight(json!({"reservationFor": {"provider": {"iataCode": "XA", "name": "Example"}}}));
+        assert_eq!(
+            first(convert(&v).unwrap()).uid,
+            "flight-ABC123-XA1@mailsift"
+        );
+    }
+
+    #[test]
+    fn an_offset_from_another_zone_is_a_correct_instant_for_most_airlines() {
+        // Both ends in Pacific time: 15:30 -07:00 is 18:30 in New York.
+        let ev = first(convert(&flight(json!({}))).unwrap());
+        assert!(ev.body.contains("DTEND:20260720T223000Z"), "{}", ev.body);
+    }
+
+    #[test]
+    fn a_fall_back_arrival_is_read_after_the_departure() {
+        let v = flight(json!({"reservationFor": {
+            "arrivalAirport": {"iataCode": "SFO"},
+            "departureTime": "2026-11-01T01:50:00-07:00",
+            "arrivalTime": "2026-11-01T01:45:00"
+        }}));
+        let ev = first(convert(&v).unwrap());
+        assert!(ev.body.contains("DTSTART:20261101T085000Z"), "{}", ev.body);
+        assert!(ev.body.contains("DTEND:20261101T094500Z"), "{}", ev.body);
+    }
+
+    #[test]
+    fn an_airport_given_by_identifier_still_gets_its_zone() {
+        let v = flight(json!({"reservationFor": {
+            "departureAirport": {"identifier": "HNL"},
+            "departureTime": "2026-07-20T10:00:00",
+            "arrivalTime": null
+        }}));
+        let ev = first(convert(&v).unwrap());
+        assert!(ev.body.contains("DTSTART:20260720T200000Z"), "{}", ev.body);
+    }
+
+    #[test]
+    fn a_blank_reservation_number_falls_through_to_the_id() {
+        let v = flight(json!({"reservationNumber": " ", "reservationId": "XYZ789"}));
+        let ev = first(convert(&v).unwrap());
+        assert_eq!(ev.uid, "flight-XYZ789-XA1@mailsift");
+        assert!(
+            ev.body.contains("DESCRIPTION:Confirmation: XYZ789"),
+            "{}",
+            ev.body
+        );
+    }
+
+    #[test]
+    fn the_fallback_uid_hashes_the_time_as_given() {
+        let v = flight(json!({
+            "reservationNumber": null,
+            "reservationFor": {"departureTime": "2026-07-20T10:00:00", "arrivalTime": null}
+        }));
+        let ev = first(convert(&v).unwrap());
+        let raw =
+            NaiveDateTime::parse_from_str("2026-07-20T10:00:00", "%Y-%m-%dT%H:%M:%S").unwrap();
+        let expected = uid_for(
+            "flight",
+            &ReservationId::default(),
+            Some("XA1"),
+            "Flight XA1: LAX -> JFK",
+            &DateTimeField::Floating(raw),
+        );
+        assert_eq!(ev.uid, expected);
+    }
+    #[test]
+    fn a_provider_given_as_a_bare_name_is_ignored() {
+        let v = flight(json!({"reservationFor": {"provider": "Example Airlines"}}));
+        assert_eq!(
+            first(convert(&v).unwrap()).uid,
+            "flight-ABC123-XA1@mailsift"
+        );
+    }
+
+    #[test]
+    fn with_one_airport_unknown_both_times_stay_floating() {
+        let v = flight(json!({"reservationFor": {
+            "departureAirport": {"iataCode": "HNL"},
+            "arrivalAirport": {"name": "Somewhere"},
+            "departureTime": "2026-07-20T10:00:00",
+            "arrivalTime": "2026-07-20T18:30:00"
+        }}));
+        let ev = first(convert(&v).unwrap());
+        assert!(
+            ev.body.contains("DTSTART:20260720T100000\r\n"),
+            "{}",
+            ev.body
+        );
+        assert!(ev.body.contains("DTEND:20260720T183000\r\n"), "{}", ev.body);
     }
 }
