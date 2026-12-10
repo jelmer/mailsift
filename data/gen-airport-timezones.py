@@ -9,10 +9,17 @@ import importlib.metadata
 
 import airportsdata
 
+# Where airportsdata lags the tz database: zones split off since.
+OVERRIDES = {
+    "CJS": "America/Ciudad_Juarez",  # tzdata 2022g
+    "GXQ": "America/Coyhaique",  # tzdata 2025b
+    "BBA": "America/Coyhaique",
+}
+
 airports = airportsdata.load("IATA")
 print(f"# IATA airport code to IANA time zone, from airportsdata {importlib.metadata.version('airportsdata')} (MIT).")
 print("# Regenerate with data/gen-airport-timezones.py.")
 for code in sorted(airports):
-    tz = airports[code]["tz"]
+    tz = OVERRIDES.get(code, airports[code]["tz"])
     if tz:
         print(f"{code}\t{tz}")

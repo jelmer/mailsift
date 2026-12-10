@@ -484,7 +484,7 @@ BAV	Asia/Shanghai
 BAX	Asia/Barnaul
 BAY	Europe/Bucharest
 BAZ	America/Boa_Vista
-BBA	America/Santiago
+BBA	America/Coyhaique
 BBB	America/Chicago
 BBC	America/Chicago
 BBD	America/Chicago
@@ -1204,7 +1204,7 @@ CJF	Australia/Perth
 CJJ	Asia/Seoul
 CJL	Asia/Karachi
 CJM	Asia/Bangkok
-CJS	America/Mazatlan
+CJS	America/Ciudad_Juarez
 CJT	America/Mexico_City
 CJU	Asia/Seoul
 CKA	America/Chicago
@@ -2481,7 +2481,7 @@ GXF	Asia/Aden
 GXG	Africa/Luanda
 GXH	Asia/Shanghai
 GXM	Asia/Makassar
-GXQ	America/Santiago
+GXQ	America/Coyhaique
 GXX	Africa/Douala
 GXY	America/Denver
 GYA	America/La_Paz
