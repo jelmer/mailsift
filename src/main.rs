@@ -278,7 +278,8 @@ struct EventTargetArgs {
     events_dir: Option<PathBuf>,
     /// PUT events to this CalDAV server. The sink runs PROPFIND from
     /// this URL to find the user's schedule inbox and default
-    /// calendar; the server root is usually enough. May include a
+    /// calendar; the server root is usually enough. A calendar
+    /// collection URL files plain events into that calendar instead. May include a
     /// username (`https://user@host/`); the password (if any) comes
     /// from `--caldav-password-file` or the config file.
     #[arg(long)]

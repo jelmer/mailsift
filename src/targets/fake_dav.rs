@@ -43,6 +43,8 @@ struct State {
     /// Status every GET fails with, if any.
     failing_gets: Option<&'static str>,
     weak_etags: bool,
+    /// Whether PROPFIND reports every URL as a calendar collection.
+    calendar_base: bool,
     requests: Vec<String>,
     writes: u32,
 }
@@ -134,6 +136,11 @@ impl FakeDav {
     /// Hand out weak ETags, which a PUT can't be made conditional on.
     pub fn use_weak_etags(&self) {
         self.state.lock().unwrap().weak_etags = true;
+    }
+
+    /// Report the base URL as a calendar collection in PROPFIND.
+    pub fn serve_base_as_calendar(&self) {
+        self.state.lock().unwrap().calendar_base = true;
     }
 
     /// Answer every GET with `status` (e.g. `"403 Forbidden"`).
@@ -238,6 +245,13 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
                         false => ("201 Created", None, Vec::new()),
                     }
                 }
+            }
+            "PROPFIND" if state.calendar_base => {
+                let body = MULTISTATUS.replace(
+                    "<D:prop>",
+                    "<D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype>",
+                );
+                ("207 Multi-Status", None, body.into_bytes())
             }
             "PROPFIND" => ("207 Multi-Status", None, MULTISTATUS.as_bytes().to_vec()),
             _ => ("404 Not Found", None, Vec::new()),
