@@ -90,7 +90,22 @@ mailsift imap-scan imaps://jelmer@mail.example.org/INBOX \
 
 The URL is the whole connection spec: scheme, optional user, host,
 optional port, optional mailbox path; without a user the current OS user
-is used. The mailbox is selected **read-only**.
+is used. The mailbox is selected **read-only**, unless `[imap_move]` is
+configured.
+
+With `[imap_move]` in the config, each message is moved after filing
+into a mailbox chosen by what it produced, e.g. `parcel = "Packages"`
+(`config.example.toml` has the full table and the order used when a
+message produces several kinds). Messages that produced nothing stay
+put, as does a message whose mailbox is the one being scanned. The
+mailbox is then opened read-write and the server must support `MOVE`
+(RFC 6851); `\Seen` is never set. `--dry-run` logs the moves
+instead, and `--no-move` scans read-only, for a one-off scan of
+another folder. A move the server refuses (say, a mailbox that doesn't
+exist yet) is logged and not retried. Moved mail is out of reach of
+the changed-extractor backfill and `--rescan`, which only search the
+mailbox being scanned: scan the destination with `--no-move` for
+those.
 
 `--extractor NAME` restricts the run to one extractor; repeat it to
 select several. Unknown names are an error rather than a silently
