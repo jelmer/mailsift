@@ -1664,6 +1664,58 @@ Content-Type: application/pdf; name=\"invoice.pdf\"\r\n\
         assert_eq!(index.message("m3@example.org").unwrap(), None);
     }
 
+    /// What `run` returns for a booking: the event alone without a
+    /// `reservations_dir`, and the same again when everything is
+    /// already filed unchanged (`FileOutcome::Kept`), so a message
+    /// processed twice is still moved by `imap-scan`.
+    #[test]
+    fn run_returns_the_kinds_filed_including_ones_already_there() {
+        use std::path::PathBuf;
+
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let extractors =
+            extractor::discover(&[manifest_dir.join("tests/fixtures/extractors")]).unwrap();
+        let raw = std::fs::read(manifest_dir.join("tests/fixtures/eml/lodging-confirmation.eml"))
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let local = EventSinkKind::LocalDir(tmp.path().join("events"));
+        let reservations = tmp.path().join("reservations");
+        let kinds_with = |sink: &EventSinkKind, reservations_dir: Option<&Path>| {
+            run(
+                &raw,
+                "test",
+                &extractors,
+                PipelineTargets {
+                    event_sink: sink,
+                    bills_dir: None,
+                    parcels_dir: None,
+                    subscriptions_dir: None,
+                    reservations_dir,
+                    receipts: None,
+                    tickets: None,
+                    firefly: None,
+                    trackers: None,
+                    trusted_forwarders: &[],
+                    recorder: &stats::Recorder::Disabled,
+                    seen: None,
+                    message_index: None,
+                },
+                DkimPolicy::Skip,
+                false,
+                None,
+            )
+            .unwrap()
+        };
+
+        let kinds = |reservations_dir| kinds_with(&local, reservations_dir);
+
+        // With no event sink the event is dropped, so nothing was filed.
+        assert_eq!(kinds_with(&EventSinkKind::Disabled, None), []);
+        assert_eq!(kinds(None), [Kind::Event]);
+        assert_eq!(kinds(Some(&reservations)), [Kind::Event, Kind::Reservation]);
+        assert_eq!(kinds(Some(&reservations)), [Kind::Event, Kind::Reservation]);
+    }
+
     #[test]
     fn run_accepts_message_at_the_limit() {
         // A message exactly at MAX_MESSAGE_BYTES must be accepted (the

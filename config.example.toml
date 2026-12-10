@@ -84,9 +84,12 @@ reservations_dir = "/home/jelmer/Documents/reservations"
 # bill, parcel, receipt, ticket, subscription); a message that produced
 # several goes by the first of ticket, reservation, event, parcel, bill,
 # receipt, subscription that has an entry. Messages that produced
-# nothing stay put. The mailbox is then opened read-write; --dry-run
-# only logs what would move. Leave `event` out to keep forwarded
-# invitations in the inbox.
+# nothing stay put, as do messages already in their mailbox.
+# The mailbox is then opened read-write (the server must support
+# MOVE); --dry-run only logs what would move, and --no-move scans
+# read-only. A booking counts as a reservation only with
+# reservations_dir set, else as an event. Leave `event` out to keep
+# forwarded invitations in the inbox.
 # [imap_move]
 # parcel = "Packages"
 # reservation = "Travel"

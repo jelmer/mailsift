@@ -30,6 +30,17 @@ pub(super) const KIND_TICKET: usize = 4;
 pub(super) const KIND_SUBSCRIPTION: usize = 5;
 pub(super) const KIND_RESERVATION: usize = 6;
 
+/// The [`Kind`] each `KIND_*` index stands for.
+const KIND_BY_INDEX: [Kind; 7] = [
+    Kind::Event,
+    Kind::Bill,
+    Kind::Parcel,
+    Kind::Receipt,
+    Kind::Ticket,
+    Kind::Subscription,
+    Kind::Reservation,
+];
+
 /// Per-`pipeline::run` tally of successful artifact filings. Used to
 /// emit one compact INFO line per source message instead of one per
 /// artifact.
@@ -39,6 +50,10 @@ pub(super) struct Summary {
     /// constants). `BTreeMap` so the rendered string is stable across
     /// invocations.
     counts: BTreeMap<String, [u32; 7]>,
+    /// Kinds whose artifact was already filed with the same content
+    /// (`FileOutcome::Kept`). Not counted in the rendered line, but
+    /// still part of what the message is about: see [`Self::kinds`].
+    kept: [bool; 7],
     /// When set, the filer functions skip the actual target write
     /// (disk / CalDAV / SMTP / Firefly / trackers) but still bump the
     /// summary as if the write had succeeded. Reports what `--dry-run`
@@ -50,6 +65,7 @@ impl Summary {
     pub(super) fn new(dry_run: bool) -> Self {
         Self {
             counts: BTreeMap::new(),
+            kept: [false; 7],
             dry_run,
         }
     }
@@ -67,25 +83,23 @@ impl Summary {
         }
     }
 
+    /// Record that an artifact of this kind was already filed as is.
+    pub(super) fn keep(&mut self, kind_index: usize) {
+        self.kept[kind_index] = true;
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.counts.is_empty()
     }
 
-    /// The artifact kinds filed for this message, each once.
+    /// The artifact kinds filed for this message, each once, counting
+    /// ones already filed unchanged: a message processed a second time
+    /// (a retry, a rescan) is still about the same thing.
     pub(super) fn kinds(&self) -> Vec<Kind> {
-        const BY_INDEX: [Kind; 7] = [
-            Kind::Event,
-            Kind::Bill,
-            Kind::Parcel,
-            Kind::Receipt,
-            Kind::Ticket,
-            Kind::Subscription,
-            Kind::Reservation,
-        ];
-        BY_INDEX
+        KIND_BY_INDEX
             .iter()
             .enumerate()
-            .filter(|(i, _)| self.counts.values().any(|c| c[*i] > 0))
+            .filter(|(i, _)| self.kept[*i] || self.counts.values().any(|c| c[*i] > 0))
             .map(|(_, kind)| *kind)
             .collect()
     }
@@ -193,7 +207,9 @@ pub(super) fn file_reservation_json(
         // a multi-leg itinerary counts as several events.
         Ok(outcomes) => {
             for outcome in outcomes {
-                if !matches!(outcome, FileOutcome::Kept(_)) {
+                if matches!(outcome, FileOutcome::Kept(_)) {
+                    summary.keep(KIND_RESERVATION);
+                } else {
                     summary.bump(extractor, KIND_RESERVATION);
                 }
             }
@@ -309,7 +325,7 @@ pub(super) fn file_bill_artifact(
         Ok(FileOutcome::Created(_) | FileOutcome::Updated(_)) => {
             summary.bump(extractor, KIND_BILL);
         }
-        Ok(FileOutcome::Kept(_)) => {}
+        Ok(FileOutcome::Kept(_)) => summary.keep(KIND_BILL),
         Err(e) => {
             warn!(
                 extractor,
@@ -362,7 +378,7 @@ pub(super) fn file_bill_blob_artifact(
         Ok(FileOutcome::Created(_) | FileOutcome::Updated(_)) => {
             summary.bump(extractor, KIND_BILL);
         }
-        Ok(FileOutcome::Kept(_)) => {}
+        Ok(FileOutcome::Kept(_)) => summary.keep(KIND_BILL),
         Err(e) => {
             warn!(
                 extractor,
@@ -390,7 +406,7 @@ pub(super) fn file_parcel_artifact(
         Ok(FileOutcome::Created(_) | FileOutcome::Updated(_)) => {
             summary.bump(extractor, KIND_PARCEL);
         }
-        Ok(FileOutcome::Kept(_)) => {}
+        Ok(FileOutcome::Kept(_)) => summary.keep(KIND_PARCEL),
         Err(e) => {
             warn!(
                 extractor,
@@ -411,7 +427,9 @@ fn file_single(
     summary: &mut Summary,
 ) {
     if summary.dry_run {
-        summary.bump(extractor, KIND_EVENT);
+        if !matches!(event_sink, EventSinkKind::Disabled) {
+            summary.bump(extractor, KIND_EVENT);
+        }
         return;
     }
     // An event whose source didn't say when it was created is dated by
@@ -461,6 +479,10 @@ fn file_single(
                 store.mark(seen::Kind::Event, &event.uid, h);
             }
         }
+        // The disabled sink drops the event and says Kept: not filed.
+        Ok(FileOutcome::Kept(_)) if !matches!(event_sink, EventSinkKind::Disabled) => {
+            summary.keep(KIND_EVENT)
+        }
         Ok(FileOutcome::Kept(_)) => {}
         Err(e) => {
             warn!(
@@ -492,7 +514,7 @@ pub(super) fn file_receipt_artifact(
         Ok(FileOutcome::Created(_) | FileOutcome::Updated(_)) => {
             summary.bump(extractor, KIND_RECEIPT);
         }
-        Ok(FileOutcome::Kept(_)) => {}
+        Ok(FileOutcome::Kept(_)) => summary.keep(KIND_RECEIPT),
         Err(e) => {
             warn!(
                 extractor,
@@ -567,7 +589,7 @@ pub(super) fn file_receipt_blob_artifact(
         Ok(Some(FileOutcome::Created(_) | FileOutcome::Updated(_))) => {
             summary.bump(extractor, KIND_RECEIPT);
         }
-        Ok(Some(FileOutcome::Kept(_))) => {}
+        Ok(Some(FileOutcome::Kept(_))) => summary.keep(KIND_RECEIPT),
         Ok(None) => {
             // Forward-sink no-op: nothing to record.
         }
@@ -620,7 +642,7 @@ pub(super) fn file_subscription_artifact(
         Ok(FileOutcome::Created(_) | FileOutcome::Updated(_)) => {
             summary.bump(extractor, KIND_SUBSCRIPTION);
         }
-        Ok(FileOutcome::Kept(_)) => {}
+        Ok(FileOutcome::Kept(_)) => summary.keep(KIND_SUBSCRIPTION),
         Err(e) => {
             warn!(
                 extractor,
@@ -656,7 +678,7 @@ pub(super) fn file_ticket_artifact(
         Ok(FileOutcome::Created(_) | FileOutcome::Updated(_)) => {
             summary.bump(extractor, KIND_TICKET);
         }
-        Ok(FileOutcome::Kept(_)) => {}
+        Ok(FileOutcome::Kept(_)) => summary.keep(KIND_TICKET),
         Err(e) => {
             warn!(
                 extractor,
@@ -1446,5 +1468,20 @@ END:VCALENDAR\r
         assert_eq!(event.extractor, RECEIPTS_FORWARD_SINK_NAME);
         assert_eq!(event.outcome, stats::Outcome::Failed);
         assert_eq!(event.ts, 42);
+    }
+
+    #[test]
+    fn kind_indexes_match_their_kinds() {
+        for (index, kind) in [
+            (KIND_EVENT, Kind::Event),
+            (KIND_BILL, Kind::Bill),
+            (KIND_PARCEL, Kind::Parcel),
+            (KIND_RECEIPT, Kind::Receipt),
+            (KIND_TICKET, Kind::Ticket),
+            (KIND_SUBSCRIPTION, Kind::Subscription),
+            (KIND_RESERVATION, Kind::Reservation),
+        ] {
+            assert_eq!(KIND_BY_INDEX[index], kind);
+        }
     }
 }

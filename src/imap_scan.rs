@@ -2,8 +2,11 @@
 //! over each message.
 //!
 //! Useful for batch-processing a backlog without going through the
-//! milter or shuffling files into a Maildir. Read-only: we never set
-//! flags, expunge, or move messages.
+//! milter or shuffling files into a Maildir. Read-only (EXAMINE) unless
+//! `[imap_move]` is configured: then the mailbox is opened read-write
+//! and each filed message is moved by what it produced (see
+//! [`move_rules`]). Flags are never set; bodies are fetched with
+//! `BODY.PEEK[]`.
 //!
 //! With `--watch`, after the initial scan the same session stays
 //! connected and uses `IDLE` ([RFC 2177]) to be notified of new mail;
@@ -196,6 +199,12 @@ pub fn move_rules(table: &BTreeMap<Kind, String>) -> Vec<(Kind, String)> {
         .collect()
 }
 
+/// Whether two names are the same mailbox: `INBOX` is
+/// case-insensitive (RFC 3501 section 5.1), every other name exact.
+fn same_mailbox(a: &str, b: &str) -> bool {
+    a == b || (a.eq_ignore_ascii_case("INBOX") && b.eq_ignore_ascii_case("INBOX"))
+}
+
 /// The mailbox a message that produced `filed` should move to, if any.
 fn move_target<'r>(filed: &[Kind], rules: &'r [(Kind, String)]) -> Option<&'r str> {
     rules
@@ -205,9 +214,36 @@ fn move_target<'r>(filed: &[Kind], rules: &'r [(Kind, String)]) -> Option<&'r st
 }
 
 /// Whether the scan will move messages, and so needs the mailbox
-/// read-write.
+/// read-write: not when every rule names the mailbox being scanned.
 fn moves_messages(config: &ImapScanConfig<'_>) -> bool {
-    !config.move_to.is_empty() && !config.dry_run
+    !config.dry_run
+        && config
+            .move_to
+            .iter()
+            .any(|(_, mailbox)| !same_mailbox(mailbox, config.mailbox))
+}
+
+/// SELECT or EXAMINE, as [`open_mailbox`] picks, for messages.
+fn open_verb(config: &ImapScanConfig<'_>) -> &'static str {
+    if moves_messages(config) {
+        "SELECT"
+    } else {
+        "EXAMINE"
+    }
+}
+
+/// Refuse a mailbox the server opened read-only (`[READ-ONLY]`, e.g.
+/// a shared folder) when messages are to be moved: every move would be
+/// refused while the scan position moved past them.
+fn check_writable(mbox: &imap::types::Mailbox, config: &ImapScanConfig<'_>) -> Result<()> {
+    if moves_messages(config) && mbox.is_read_only {
+        anyhow::bail!(
+            "{} is read-only for this user, so [imap_move] can't move messages out of it; \
+             pass --no-move to scan it anyway",
+            config.mailbox
+        );
+    }
+    Ok(())
 }
 
 /// SELECT (read-write) when messages will be moved, otherwise EXAMINE.
@@ -249,10 +285,28 @@ pub fn run(config: ImapScanConfig<'_>) -> Result<()> {
             .into());
         }
         Err(e) => {
-            return Err(anyhow::Error::new(e).context(format!("EXAMINE {}", config.mailbox)));
+            return Err(anyhow::Error::new(e).context(format!(
+                "{} {}",
+                open_verb(&config),
+                config.mailbox
+            )));
         }
     };
+    check_writable(&mbox, &config)?;
     if moves_messages(&config) {
+        // UID MOVE (RFC 6851) has no fallback here: refuse up front
+        // rather than warn on every batch.
+        let caps = session.capabilities().context("CAPABILITY")?;
+        // Capability names are case-insensitive (RFC 3501 section 9).
+        let has_move = caps.iter().any(
+            |c| matches!(c, imap_proto::types::Capability::Atom(a) if a.eq_ignore_ascii_case("MOVE")),
+        );
+        if !has_move {
+            anyhow::bail!(
+                "the server does not support MOVE (RFC 6851), which [imap_move] needs; \
+                 remove [imap_move] or pass --no-move"
+            );
+        }
         info!(
             mailbox = config.mailbox,
             exists = mbox.exists,
@@ -651,6 +705,9 @@ fn backfill(
     let subset = ImapScanConfig {
         extractors: changed,
         cursor_file: None,
+        // Only the changed extractors run, so what they file isn't the
+        // whole of what a message is about: leave moving to full scans.
+        move_to: &[],
         ..*config
     };
     let pb = make_progress_bar(uids.len() as u64);
@@ -963,21 +1020,36 @@ fn fetch_and_process(
             (*uid, kinds)
         })
         .collect();
-    move_filed(session, &filed, config);
+    move_filed(session, &filed, config)?;
     Ok(processed)
 }
 
 /// Move each message that produced something into its `move_to`
-/// mailbox, one UID MOVE per mailbox. A failed move only warns: the
-/// message stays where it was and its artifacts are already filed.
+/// mailbox, one UID MOVE per mailbox. A message whose mailbox is the
+/// one being scanned stays: a UID MOVE into the selected mailbox is
+/// refused, or copies the message to a new UID that `--watch` would
+/// then process and move again, forever. The winning rule is picked
+/// first, so scanning `Packages` doesn't send a parcel-and-receipt
+/// mail on to `Receipts`.
+///
+/// A move that fails without reaching the server's mailbox (NO or BAD,
+/// e.g. a mailbox that doesn't exist, or a name the client won't send)
+/// only warns: the message
+/// stays where it was and its artifacts are already filed. Any other
+/// error means the connection is gone; it is returned so the batch
+/// isn't counted as done, and the retry on a fresh connection files
+/// it again and moves it then. Filing again is a no-op for stored
+/// artifacts (`Kept`), but a forwarded receipt is mailed again.
 fn move_filed(
     session: &mut Session<imap::Connection>,
     filed: &[(u32, Vec<Kind>)],
     config: &ImapScanConfig<'_>,
-) {
+) -> Result<()> {
     let mut by_mailbox: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
     for (uid, kinds) in filed {
-        if let Some(mailbox) = move_target(kinds, config.move_to) {
+        if let Some(mailbox) = move_target(kinds, config.move_to)
+            .filter(|mailbox| !same_mailbox(mailbox, config.mailbox))
+        {
             by_mailbox.entry(mailbox).or_default().push(*uid);
         }
     }
@@ -989,10 +1061,16 @@ fn move_filed(
         } else {
             match session.uid_mv(&set, mailbox) {
                 Ok(()) => info!(mailbox, uids = %set, "moved"),
-                Err(e) => warn!(mailbox, uids = %set, error = %e, "move failed; left in place"),
+                Err(e @ (imap::Error::No(_) | imap::Error::Bad(_) | imap::Error::Validate(_))) => {
+                    warn!(mailbox, uids = %set, error = %e, "move refused; left in place")
+                }
+                Err(e) => {
+                    return Err(anyhow::Error::new(e).context(format!("UID MOVE {set} {mailbox}")));
+                }
             }
         }
     }
+    Ok(())
 }
 
 /// Maximum backoff between failed reconnect attempts. Capped so a
@@ -1245,7 +1323,8 @@ fn reselect(
     previous: Option<u32>,
 ) -> Result<Option<u32>> {
     let mbox = open_mailbox(session, config)
-        .with_context(|| format!("EXAMINE {} after reconnect", config.mailbox))?;
+        .with_context(|| format!("{} {} after reconnect", open_verb(config), config.mailbox))?;
+    check_writable(&mbox, config)?;
     if let (Some(prev), Some(now)) = (previous, mbox.uid_validity)
         && prev != now
     {
@@ -1446,7 +1525,7 @@ mod tests {
     #[test]
     fn move_target_picks_the_highest_priority_kind_configured() {
         let table: BTreeMap<Kind, String> = toml::from_str::<crate::config::Config>(
-            "[imap_move]\nparcel = \"Packages\"\nreservation = \"Travel\"\nevent = \"Travel\"\nreceipt = \"Receipts\"\n",
+            "[imap_move]\nparcel = \"Packages\"\nreservation = \"Travel\"\nevent = \"Calendar\"\nreceipt = \"Receipts\"\n",
         )
         .unwrap()
         .imap_move;
@@ -1465,7 +1544,233 @@ mod tests {
         // Kinds without a rule, and messages that produced nothing, stay put.
         assert_eq!(move_target(&[Kind::Bill], &rules), None);
         assert_eq!(move_target(&[], &rules), None);
+        assert_eq!(move_target(&[Kind::Event], &rules), Some("Calendar"));
         assert_eq!(move_target(&[Kind::Parcel], &[]), None);
+    }
+
+    #[test]
+    fn same_mailbox_folds_case_only_for_inbox() {
+        assert!(same_mailbox("inbox", "INBOX"));
+        assert!(same_mailbox("Receipts", "Receipts"));
+        assert!(!same_mailbox("receipts", "Receipts"));
+    }
+
+    #[test]
+    fn a_scan_of_a_destination_leaves_its_messages_and_stays_read_only() {
+        let recorder = crate::stats::Recorder::Disabled;
+        let rules = [
+            (Kind::Parcel, "Packages".to_string()),
+            (Kind::Receipt, "Receipts".to_string()),
+        ];
+        let mut config = scan_config(&rules, false, &recorder);
+        config.mailbox = "Packages";
+        // Parcel wins, and that's where it already is: no move to Receipts.
+        let (mut session, sent) = scripted_session(&["TAG OK moved\r\n"]);
+        let filed = [
+            (4, vec![Kind::Receipt, Kind::Parcel]),
+            (6, vec![Kind::Receipt]),
+        ];
+        move_filed(&mut session, &filed, &config).unwrap();
+        assert_eq!(sent_commands(&sent), ["UID MOVE 6 \"Receipts\""]);
+        assert!(moves_messages(&config));
+        let only_self = [(Kind::Parcel, "Packages".to_string())];
+        config.move_to = &only_self;
+        assert!(!moves_messages(&config));
+    }
+
+    #[test]
+    fn a_read_only_select_is_refused_when_moving() {
+        let recorder = crate::stats::Recorder::Disabled;
+        let rules = [(Kind::Parcel, "Packages".to_string())];
+        let (mut session, _) = scripted_session(&["* 3 EXISTS\r\nTAG OK [READ-ONLY] shared\r\n"]);
+        let config = scan_config(&rules, false, &recorder);
+        let mbox = open_mailbox(&mut session, &config).unwrap();
+        assert!(check_writable(&mbox, &config).is_err());
+        assert!(check_writable(&mbox, &scan_config(&rules, true, &recorder)).is_ok());
+    }
+
+    /// A connection that replays `script` as the server's side and
+    /// keeps what the client wrote; past the script it reads EOF.
+    struct ScriptedConn {
+        script: std::io::Cursor<Vec<u8>>,
+        sent: Arc<std::sync::Mutex<Vec<u8>>>,
+    }
+
+    impl std::io::Read for ScriptedConn {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.script.read(buf)
+        }
+    }
+
+    impl std::io::Write for ScriptedConn {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.sent.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl imap::extensions::idle::SetReadTimeout for ScriptedConn {
+        fn set_read_timeout(&mut self, _: Option<Duration>) -> imap::error::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A logged-in session whose server answers each later command
+    /// with the next of `responses` (tagged a2, a3, ...), and the
+    /// commands it was sent after logging in.
+    fn scripted_session(
+        responses: &[&str],
+    ) -> (Session<imap::Connection>, Arc<std::sync::Mutex<Vec<u8>>>) {
+        let mut script = String::from("a1 OK logged in\r\n");
+        for (i, r) in responses.iter().enumerate() {
+            script.push_str(&r.replace("TAG", &format!("a{}", i + 2)));
+        }
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let conn: imap::Connection = Box::new(ScriptedConn {
+            script: std::io::Cursor::new(script.into_bytes()),
+            sent: Arc::clone(&sent),
+        });
+        let session = imap::Client::new(conn)
+            .login("u", "p")
+            .map_err(|(e, _)| e)
+            .unwrap();
+        sent.lock().unwrap().clear();
+        (session, sent)
+    }
+
+    fn sent_commands(sent: &std::sync::Mutex<Vec<u8>>) -> Vec<String> {
+        String::from_utf8(sent.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(|l| l.split_once(' ').unwrap().1.to_string())
+            .collect()
+    }
+
+    fn scan_config<'a>(
+        move_to: &'a [(Kind, String)],
+        dry_run: bool,
+        recorder: &'a crate::stats::Recorder,
+    ) -> ImapScanConfig<'a> {
+        ImapScanConfig {
+            host: "localhost",
+            port: 993,
+            auth: AuthMethod::Login {
+                user: "u",
+                password: "p",
+            },
+            mailbox: "INBOX",
+            since: None,
+            before: None,
+            limit: None,
+            extractors: &[],
+            targets: PipelineTargets {
+                event_sink: &crate::targets::EventSinkKind::Disabled,
+                bills_dir: None,
+                parcels_dir: None,
+                subscriptions_dir: None,
+                reservations_dir: None,
+                receipts: None,
+                tickets: None,
+                firefly: None,
+                trackers: None,
+                trusted_forwarders: &[],
+                recorder,
+                seen: None,
+                message_index: None,
+            },
+            dry_run,
+            watch: false,
+            cursor_file: None,
+            rescan: false,
+            move_to,
+        }
+    }
+
+    const SELECTED: &str = "* 3 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\nTAG OK done\r\n";
+
+    #[test]
+    fn open_mailbox_selects_only_when_moving() {
+        let recorder = crate::stats::Recorder::Disabled;
+        let rules = [(Kind::Parcel, "Packages".to_string())];
+        for (rules, dry_run, verb) in [
+            (&rules[..], false, "SELECT"),
+            (&rules[..], true, "EXAMINE"),
+            (&[][..], false, "EXAMINE"),
+        ] {
+            let (mut session, sent) = scripted_session(&[SELECTED]);
+            let mbox = open_mailbox(&mut session, &scan_config(rules, dry_run, &recorder)).unwrap();
+            assert_eq!(mbox.uid_validity, Some(7));
+            assert_eq!(sent_commands(&sent), [format!("{verb} \"INBOX\"")]);
+        }
+    }
+
+    fn filed() -> Vec<(u32, Vec<Kind>)> {
+        vec![
+            (5, vec![Kind::Parcel]),
+            (9, vec![]),
+            (3, vec![Kind::Receipt, Kind::Parcel]),
+            (7, vec![Kind::Event, Kind::Reservation]),
+            (8, vec![Kind::Bill]),
+        ]
+    }
+
+    #[test]
+    fn move_filed_moves_each_mailbox_s_uids_at_once() {
+        let recorder = crate::stats::Recorder::Disabled;
+        let rules = [
+            (Kind::Reservation, "Travel".to_string()),
+            (Kind::Parcel, "Packages".to_string()),
+        ];
+        let ok = "TAG OK moved\r\n";
+        let (mut session, sent) = scripted_session(&[ok, ok]);
+        move_filed(
+            &mut session,
+            &filed(),
+            &scan_config(&rules, false, &recorder),
+        )
+        .unwrap();
+        assert_eq!(
+            sent_commands(&sent),
+            ["UID MOVE 3,5 \"Packages\"", "UID MOVE 7 \"Travel\""]
+        );
+    }
+
+    #[test]
+    fn move_filed_sends_nothing_on_a_dry_run() {
+        let recorder = crate::stats::Recorder::Disabled;
+        let rules = [(Kind::Parcel, "Packages".to_string())];
+        let (mut session, sent) = scripted_session(&[]);
+        move_filed(
+            &mut session,
+            &filed(),
+            &scan_config(&rules, true, &recorder),
+        )
+        .unwrap();
+        assert!(sent_commands(&sent).is_empty());
+    }
+
+    #[test]
+    fn move_filed_warns_on_a_refusal_but_fails_on_a_lost_connection() {
+        let recorder = crate::stats::Recorder::Disabled;
+        let rules = [(Kind::Parcel, "Packages".to_string())];
+        let config = scan_config(&rules, false, &recorder);
+        let (mut session, _) = scripted_session(&["TAG NO [TRYCREATE] no such mailbox\r\n"]);
+        move_filed(&mut session, &filed(), &config).unwrap();
+        // A name the client refuses to send is a refusal too, not a
+        // lost connection to retry forever.
+        let bad = [(Kind::Parcel, "Pack\nages".to_string())];
+        let (mut session, sent) = scripted_session(&[]);
+        move_filed(&mut session, &filed(), &scan_config(&bad, false, &recorder)).unwrap();
+        assert!(sent_commands(&sent).is_empty());
+        let (mut session, _) = scripted_session(&[]);
+        let err = move_filed(&mut session, &filed(), &config).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("UID MOVE 3,5 Packages"),
+            "{err:#}"
+        );
     }
 
     #[test]
@@ -1758,26 +2063,11 @@ mod tests {
         assert_eq!(attempts, 3);
     }
 
-    /// Replays a canned server response and discards what we send.
-    struct CannedStream(std::io::Cursor<&'static [u8]>);
-
-    impl std::io::Read for CannedStream {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            self.0.read(buf)
-        }
-    }
-
-    impl std::io::Write for CannedStream {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     fn login_error(response: &'static [u8]) -> imap::Error {
-        let client = imap::Client::new(CannedStream(std::io::Cursor::new(response)));
+        let client = imap::Client::new(ScriptedConn {
+            script: std::io::Cursor::new(response.to_vec()),
+            sent: Default::default(),
+        });
         match client.login("user", "pass") {
             Ok(_) => panic!("login unexpectedly succeeded"),
             Err((e, _)) => e,
