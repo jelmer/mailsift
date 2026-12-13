@@ -59,6 +59,8 @@ pub(super) struct Summary {
     /// summary as if the write had succeeded. Reports what `--dry-run`
     /// would do.
     pub(super) dry_run: bool,
+    /// An extractor or the filing of one of its artifacts failed.
+    pub(super) failed: bool,
 }
 
 impl Summary {
@@ -67,6 +69,7 @@ impl Summary {
             counts: BTreeMap::new(),
             kept: [false; 7],
             dry_run,
+            failed: false,
         }
     }
 
@@ -154,6 +157,7 @@ pub(super) fn file_event_artifact(
                 error = format!("{e:#}"),
                 "failed to read event body"
             );
+            summary.failed = true;
             return;
         }
     };
@@ -167,6 +171,7 @@ pub(super) fn file_event_artifact(
                 error = format!("{e:#}"),
                 "failed to parse event body"
             );
+            summary.failed = true;
             return;
         }
     };
@@ -221,6 +226,7 @@ pub(super) fn file_reservation_json(
                 error = format!("{e:#}"),
                 "failed to file reservation"
             );
+            summary.failed = true;
         }
     }
 }
@@ -253,6 +259,7 @@ pub(super) fn cancel_superseded_legs(
                 error = format!("{e:#}"),
                 "failed to cancel superseded legs"
             );
+            summary.failed = true;
             return;
         }
     };
@@ -267,6 +274,7 @@ pub(super) fn cancel_superseded_legs(
                     error = format!("{e:#}"),
                     "failed to convert cancelled leg"
                 );
+                summary.failed = true;
                 continue;
             }
         };
@@ -293,6 +301,7 @@ pub(super) fn file_reservation_artifact(
                 error = format!("{e:#}"),
                 "failed to convert reservation"
             );
+            summary.failed = true;
             return;
         }
     };
@@ -333,6 +342,7 @@ pub(super) fn file_bill_artifact(
                 error = format!("{e:#}"),
                 "failed to file bill"
             );
+            summary.failed = true;
         }
     }
 }
@@ -350,10 +360,6 @@ pub(super) fn file_bill_blob_artifact(
     message_date: Option<DateTime<FixedOffset>>,
     summary: &mut Summary,
 ) {
-    if summary.dry_run {
-        summary.bump(extractor, KIND_BILL);
-        return;
-    }
     let Some((pair, received_at)) = sibling_json_body(all_artifacts, Kind::Bill, &artifact.slug)
         .and_then(|body| {
             let pair = bills::paired_name_from_json(&body)?;
@@ -366,8 +372,14 @@ pub(super) fn file_bill_blob_artifact(
             slug = %artifact.slug,
             "bill blob has no same-slug .bill.json sibling; dropping"
         );
+        summary.failed = true;
         return;
     };
+    // After the pairing, so a dry run counts only what a live one files.
+    if summary.dry_run {
+        summary.bump(extractor, KIND_BILL);
+        return;
+    }
     match bills::file_bill_blob(
         &artifact.path,
         &artifact.ext,
@@ -386,6 +398,7 @@ pub(super) fn file_bill_blob_artifact(
                 error = format!("{e:#}"),
                 "failed to file bill blob"
             );
+            summary.failed = true;
         }
     }
 }
@@ -414,6 +427,7 @@ pub(super) fn file_parcel_artifact(
                 error = format!("{e:#}"),
                 "failed to file parcel"
             );
+            summary.failed = true;
         }
     }
 }
@@ -426,10 +440,12 @@ fn file_single(
     message_date: Option<DateTime<FixedOffset>>,
     summary: &mut Summary,
 ) {
+    // The disabled sink drops the event: nothing is filed.
+    if matches!(event_sink, EventSinkKind::Disabled) {
+        return;
+    }
     if summary.dry_run {
-        if !matches!(event_sink, EventSinkKind::Disabled) {
-            summary.bump(extractor, KIND_EVENT);
-        }
+        summary.bump(extractor, KIND_EVENT);
         return;
     }
     // An event whose source didn't say when it was created is dated by
@@ -451,6 +467,7 @@ fn file_single(
                 error = format!("{e:#}"),
                 "failed to date event by its message"
             );
+            summary.failed = true;
             return;
         }
     };
@@ -479,11 +496,7 @@ fn file_single(
                 store.mark(seen::Kind::Event, &event.uid, h);
             }
         }
-        // The disabled sink drops the event and says Kept: not filed.
-        Ok(FileOutcome::Kept(_)) if !matches!(event_sink, EventSinkKind::Disabled) => {
-            summary.keep(KIND_EVENT)
-        }
-        Ok(FileOutcome::Kept(_)) => {}
+        Ok(FileOutcome::Kept(_)) => summary.keep(KIND_EVENT),
         Err(e) => {
             warn!(
                 extractor,
@@ -491,6 +504,7 @@ fn file_single(
                 error = format!("{e:#}"),
                 "failed to file event"
             );
+            summary.failed = true;
         }
     }
 }
@@ -522,6 +536,7 @@ pub(super) fn file_receipt_artifact(
                 error = format!("{e:#}"),
                 "failed to file receipt"
             );
+            summary.failed = true;
             // The forward sink is the only receipt variant that talks
             // to the network (SMTP or a sendmail pipe). Its failures
             // are the ones a human might want to see on the dashboard,
@@ -562,10 +577,6 @@ pub(super) fn file_receipt_blob_artifact(
     message_date: Option<DateTime<FixedOffset>>,
     summary: &mut Summary,
 ) {
-    if summary.dry_run {
-        summary.bump(extractor, KIND_RECEIPT);
-        return;
-    }
     let Some((pair, received_at)) = sibling_json_body(all_artifacts, Kind::Receipt, &artifact.slug)
         .and_then(|body| {
             let pair = receipts::paired_name_from_json(&body)?;
@@ -578,8 +589,14 @@ pub(super) fn file_receipt_blob_artifact(
             slug = %artifact.slug,
             "receipt blob has no same-slug .receipt.json sibling; dropping"
         );
+        summary.failed = true;
         return;
     };
+    // After the pairing, so a dry run counts only what a live one files.
+    if summary.dry_run {
+        summary.bump(extractor, KIND_RECEIPT);
+        return;
+    }
     match sink.file_receipt_blob(
         &artifact.path,
         &artifact.ext,
@@ -600,6 +617,7 @@ pub(super) fn file_receipt_blob_artifact(
                 error = format!("{e:#}"),
                 "failed to file receipt blob"
             );
+            summary.failed = true;
         }
     }
 }
@@ -650,6 +668,7 @@ pub(super) fn file_subscription_artifact(
                 error = format!("{e:#}"),
                 "failed to file subscription"
             );
+            summary.failed = true;
         }
     }
 }
@@ -686,6 +705,7 @@ pub(super) fn file_ticket_artifact(
                 error = format!("{e:#}"),
                 "failed to file ticket"
             );
+            summary.failed = true;
         }
     }
 }
@@ -1289,6 +1309,39 @@ END:VCALENDAR\r
             b"%PDF"
         );
         assert_eq!(summary.render(), "ex=2 bills");
+    }
+
+    /// An orphan blob is dropped on a live run, so a dry run must not
+    /// count it either; the drop marks the message failed, so
+    /// imap-scan leaves it where it is.
+    #[test]
+    fn dry_run_does_not_count_an_orphan_blob() {
+        let src = tempfile::TempDir::new().unwrap();
+        let pdf = src.path().join("acme.bill.pdf");
+        fs::write(&pdf, b"%PDF").unwrap();
+        let arts = vec![Artifact {
+            kind: Kind::Bill,
+            path: pdf,
+            slug: "acme".into(),
+            ext: "pdf".into(),
+        }];
+        let mut summary = Summary::new(true);
+        file_bill_blob_artifact("ex", &arts[0], &arts, src.path(), None, &mut summary);
+        assert!(summary.kinds().is_empty());
+        assert!(summary.failed);
+    }
+
+    /// A bill that can't be filed marks the message failed.
+    #[test]
+    fn a_failed_filing_marks_the_message_failed() {
+        let out = tempfile::TempDir::new().unwrap();
+        let bad = out.path().join("acme.bill.json");
+        fs::write(&bad, "not json").unwrap();
+        let art = artifact(Kind::Bill, bad);
+        let mut summary = Summary::new(false);
+        file_bill_artifact("ex", &art, out.path(), None, None, &mut summary);
+        assert!(summary.kinds().is_empty());
+        assert!(summary.failed);
     }
 
     /// With a dedup store, an event CalDAV already has unchanged

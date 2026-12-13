@@ -364,8 +364,8 @@ fn artifact_records(a: &Artifact) -> Result<Vec<ProducedRecord>> {
 /// successfully filed, so the user can correlate output back to a
 /// specific message.
 ///
-/// Returns the artifact kinds filed (or, with `dry_run`, that would
-/// have been), so a caller can act on the message afterwards.
+/// Returns what was filed (or, with `dry_run`, would have been), so a
+/// caller can act on the message afterwards.
 pub fn run(
     raw: &[u8],
     source: &str,
@@ -374,7 +374,7 @@ pub fn run(
     dkim_policy: DkimPolicy,
     dry_run: bool,
     mut explain: Option<&mut Vec<ExplainRecord>>,
-) -> Result<Vec<Kind>> {
+) -> Result<Filed> {
     let PipelineTargets {
         event_sink,
         bills_dir,
@@ -398,12 +398,12 @@ pub fn run(
             limit = MAX_MESSAGE_BYTES,
             "skipping oversized message; exceeds MAX_MESSAGE_BYTES"
         );
-        return Ok(Vec::new());
+        return Ok(Filed::default());
     }
 
     if extractors.is_empty() {
         warn!("no extractors configured; nothing to do");
-        return Ok(Vec::new());
+        return Ok(Filed::default());
     }
 
     // The outer message's ID even when a trusted forward is unwrapped
@@ -542,6 +542,7 @@ pub fn run(
             Err(e) => {
                 let elapsed = started.elapsed();
                 warn!(extractor = %ex.name, error = format!("{e:#}"), "extractor failed");
+                summary.failed = true;
                 if let Some(buf) = explain.as_deref_mut() {
                     buf.push(ExplainRecord {
                         extractor: ex.name.clone(),
@@ -899,7 +900,21 @@ pub fn run(
         }
     }
 
-    Ok(summary.kinds())
+    Ok(Filed {
+        kinds: summary.kinds(),
+        failed: summary.failed,
+    })
+}
+
+/// What [`run`] filed for a message.
+#[derive(Debug, Default)]
+pub struct Filed {
+    /// The artifact kinds filed, each once, counting ones already
+    /// filed unchanged.
+    pub kinds: Vec<Kind>,
+    /// An extractor failed, or filing one of its artifacts did: the
+    /// message wasn't handled in full, so it shouldn't be moved.
+    pub failed: bool,
 }
 
 /// The message's `Message-ID`, unless it has none (or an empty one).
@@ -1705,6 +1720,7 @@ Content-Type: application/pdf; name=\"invoice.pdf\"\r\n\
                 None,
             )
             .unwrap()
+            .kinds
         };
 
         let kinds = |reservations_dir| kinds_with(&local, reservations_dir);

@@ -562,7 +562,7 @@ struct ImapScanArgs {
     rescan: bool,
     /// Ignore `[imap_move]`: leave every message where it is and open
     /// the mailbox read-only, e.g. for a one-off scan of another
-    /// folder with the usual config.
+    /// folder with the usual config. Implied by `--extractor`.
     #[arg(long)]
     no_move: bool,
 }
@@ -1799,7 +1799,9 @@ fn run() -> Result<()> {
                 watch,
                 cursor_file: cursor_file.as_ref(),
                 rescan,
-                move_to: &if no_move {
+                // With --extractor only some extractors run, so what
+                // they file isn't the whole of what a message is about.
+                move_to: &if no_move || !only.is_empty() {
                     Vec::new()
                 } else {
                     imap_scan::move_rules(&config.imap_move)
