@@ -14,6 +14,7 @@ OVERRIDES = {
     "CJS": "America/Ciudad_Juarez",  # tzdata 2022g
     "GXQ": "America/Coyhaique",  # tzdata 2025b
     "BBA": "America/Coyhaique",
+    "CUU": "America/Chihuahua",  # tzdata 2022g: Chihuahua city back on Central time
 }
 
 airports = airportsdata.load("IATA")

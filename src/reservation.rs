@@ -496,8 +496,11 @@ fn render(r: Reservation) -> Option<SingleEvent> {
             if f.reservation_for.arrival_time.is_some() && (dep_tz.is_none() || arr_tz.is_none()) {
                 (dep_tz, arr_tz) = (None, None);
             }
-            let fix_offsets = airline_code(&f.reservation_for)
-                .is_some_and(|code| LOCAL_CLOCK_AIRLINES.contains(&code));
+            let fix_offsets = airline_code(&f.reservation_for).is_some_and(|code| {
+                LOCAL_CLOCK_AIRLINES
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(code))
+            });
             uid_time = Some(f.reservation_for.departure_time.clone());
             let departure =
                 in_airport_zone(f.reservation_for.departure_time, dep_tz, fix_offsets, None);
@@ -508,7 +511,18 @@ fn render(r: Reservation) -> Option<SingleEvent> {
             let arrival = f
                 .reservation_for
                 .arrival_time
+                .clone()
                 .map(|t| in_airport_zone(t, arr_tz, fix_offsets, not_before));
+            // A clock time in a spring-forward gap stays floating; then
+            // the other end must too.
+            let zoned = |t: &DateTimeField| matches!(t, DateTimeField::Zoned(_));
+            let (departure, arrival) = match &arrival {
+                Some(a) if zoned(a) != zoned(&departure) => (
+                    uid_time.clone().expect("set above"),
+                    f.reservation_for.arrival_time,
+                ),
+                _ => (departure, arrival),
+            };
             ("flight", summary, departure, arrival, dep_label, f.id, leg)
         }
         Reservation::Train(t) => line_event("Train", t),
@@ -679,11 +693,6 @@ fn flight_summary(f: &Flight) -> String {
     }
 }
 
-/// The airline + flight number pair (`KL1012`) used to keep the legs of
-/// one booking apart in both the summary line and the calendar UID. All
-/// four legs of a return trip share the booking reference, so without
-/// this the UID would collapse and each leg's `.ics` file would clobber
-/// the last one written.
 /// The flight or train number that tells one leg of a booking from
 /// the others, as it appears in the leg's calendar UID. None for
 /// bookings that aren't journeys, and for legs without a number.
@@ -723,9 +732,21 @@ fn airline_code(f: &Flight) -> Option<&str> {
     .find(|code| !code.is_empty())
 }
 
+/// The airline + flight number pair (`KL1012`) used to keep the legs of
+/// one booking apart in both the summary line and the calendar UID. All
+/// four legs of a return trip share the booking reference, so without
+/// this the UID would collapse and each leg's `.ics` file would clobber
+/// the last one written. Only `airline` counts, not `provider`: the UID
+/// must not change with how a sender names the airline, or an update or
+/// cancellation would land beside the booked flight instead of on it.
 fn flight_leg_code(f: &Flight) -> Option<String> {
     let flight_no = f.flight_number.as_deref().unwrap_or("").trim();
-    let airline_code = airline_code(f).unwrap_or("");
+    let airline_code = f
+        .airline
+        .as_ref()
+        .and_then(|a| a.iata_code.as_deref())
+        .unwrap_or("")
+        .trim();
     let code = format!("{airline_code}{flight_no}");
     (!code.is_empty()).then_some(code)
 }
@@ -816,7 +837,13 @@ fn in_airport_zone(
     let wall = match &t {
         DateTimeField::Zoned(_) if !fix_offsets => return t,
         DateTimeField::Zoned(dt) if dt.offset().local_minus_utc() == 0 => return t,
-        DateTimeField::Zoned(dt) if dt.with_timezone(&tz).offset().fix() == *dt.offset() => {
+        // An offset the airport did have at that moment stands, unless it
+        // puts an arrival before the departure: on a fall-back night a
+        // stale summer offset is valid for the repeated hour.
+        DateTimeField::Zoned(dt)
+            if dt.with_timezone(&tz).offset().fix() == *dt.offset()
+                && !not_before.is_some_and(|min| *dt <= min) =>
+        {
             return t;
         }
         DateTimeField::Zoned(dt) => dt.naive_local(),
@@ -839,10 +866,11 @@ fn in_airport_zone(
 
 fn airport_label(place: Option<&Place>) -> Option<String> {
     let place = place?;
-    let code = place
-        .iata_code
-        .as_deref()
-        .or(place.identifier.as_deref())
+    let code = [place.iata_code.as_deref(), place.identifier.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|c| !c.is_empty())
         .map(str::to_string);
     // Some senders repeat the code as the name ("HNL (HNL)").
     let name = place.name.clone().filter(|n| {
@@ -1085,6 +1113,52 @@ mod tests {
     }
 
     #[test]
+    fn a_spring_forward_gap_leaves_both_ends_floating() {
+        // 02:30 on 8 March 2026 does not exist in Los Angeles.
+        let v = json!({
+            "@type": "FlightReservation",
+            "reservationId": "GAP1",
+            "reservationFor": {
+                "@type": "Flight",
+                "flightNumber": "1",
+                "departureAirport": {"@type": "Airport", "iataCode": "LAX"},
+                "arrivalAirport": {"@type": "Airport", "iataCode": "JFK"},
+                "departureTime": "2026-03-08T02:30:00",
+                "arrivalTime": "2026-03-08T10:45:00"
+            }
+        });
+        let ev = first(convert(&v).unwrap());
+        assert!(
+            ev.body.contains("DTSTART:20260308T023000\r\n"),
+            "{}",
+            ev.body
+        );
+        assert!(ev.body.contains("DTEND:20260308T104500\r\n"), "{}", ev.body);
+    }
+
+    #[test]
+    fn a_stale_summer_offset_in_the_repeated_hour_does_not_end_before_departure() {
+        // Alaska (here in lower case) on fall-back night: 01:45 -07:00 is
+        // a real instant in Los Angeles, but it is before the departure.
+        let v = json!({
+            "@type": "FlightReservation",
+            "reservationId": "FALL1",
+            "reservationFor": {
+                "@type": "Flight",
+                "flightNumber": "2",
+                "provider": {"@type": "Airline", "iataCode": "as"},
+                "departureAirport": {"@type": "Airport", "iataCode": "LAX"},
+                "arrivalAirport": {"@type": "Airport", "iataCode": "SFO"},
+                "departureTime": "2026-11-01T01:50:00-07:00",
+                "arrivalTime": "2026-11-01T01:45:00-07:00"
+            }
+        });
+        let ev = first(convert(&v).unwrap());
+        assert!(ev.body.contains("DTSTART:20261101T085000Z"), "{}", ev.body);
+        assert!(ev.body.contains("DTEND:20261101T094500Z"), "{}", ev.body);
+    }
+
+    #[test]
     fn flight_offsets_that_disagree_with_the_airport_are_read_in_its_zone() {
         // Shaped like Alaska Airlines' markup: the clock times are the
         // airports' local times, the offsets are not (a Honolulu departure
@@ -1104,9 +1178,11 @@ mod tests {
             }
         });
         let ev = first(convert(&v).unwrap());
-        assert_eq!(ev.uid, "flight-ABC123-AS100@mailsift");
+        // The UID keeps to `airline`, so it is the same however a mail
+        // names the airline.
+        assert_eq!(ev.uid, "flight-ABC123-100@mailsift");
         assert!(
-            ev.body.contains("SUMMARY:Flight AS100: HNL -> LAX"),
+            ev.body.contains("SUMMARY:Flight 100: HNL -> LAX"),
             "{}",
             ev.body
         );
