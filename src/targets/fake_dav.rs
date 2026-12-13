@@ -43,8 +43,10 @@ struct State {
     /// Status every GET fails with, if any.
     failing_gets: Option<&'static str>,
     weak_etags: bool,
-    /// Whether PROPFIND reports every URL as a calendar collection.
-    calendar_base: bool,
+    /// The path PROPFIND reports as a calendar collection, if any.
+    calendar_at: Option<String>,
+    /// A path answered with a 308, and where to.
+    redirect: Option<(String, String)>,
     requests: Vec<String>,
     writes: u32,
 }
@@ -138,9 +140,16 @@ impl FakeDav {
         self.state.lock().unwrap().weak_etags = true;
     }
 
-    /// Report the base URL as a calendar collection in PROPFIND.
-    pub fn serve_base_as_calendar(&self) {
-        self.state.lock().unwrap().calendar_base = true;
+    /// Report `path` (e.g. `/from-mail/`) as a calendar collection in
+    /// PROPFIND, whatever the query.
+    pub fn serve_as_calendar(&self, path: &str) {
+        self.state.lock().unwrap().calendar_at = Some(path.to_string());
+    }
+
+    /// Answer every request for `path` (whatever the query) with a 308 to
+    /// `location`.
+    pub fn redirect(&self, path: &str, location: &str) {
+        self.state.lock().unwrap().redirect = Some((path.to_string(), location.to_string()));
     }
 
     /// Answer every GET with `status` (e.g. `"403 Forbidden"`).
@@ -197,6 +206,20 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
     let (status, etag, response_body) = {
         let mut state = state.lock().unwrap();
         state.requests.push(format!("{method} {path}"));
+        let path_only = path.split_once('?').map_or(path.as_str(), |(p, _)| p);
+        if let Some((_, location)) = state
+            .redirect
+            .as_ref()
+            .filter(|(from, _)| from == path_only)
+        {
+            let mut stream = reader.into_inner();
+            write!(
+                stream,
+                "HTTP/1.1 308 Permanent Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            return;
+        }
         match method.as_str() {
             "GET" if state.failing_gets.is_some() => {
                 (state.failing_gets.unwrap(), None, Vec::new())
@@ -246,11 +269,16 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
                     }
                 }
             }
-            "PROPFIND" if state.calendar_base => {
-                let body = MULTISTATUS.replace(
-                    "<D:prop>",
-                    "<D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype>",
-                );
+            "PROPFIND" if state.calendar_at.as_deref() == Some(path_only) => {
+                let body = MULTISTATUS
+                    .replace(
+                        "<D:href>/</D:href>",
+                        &format!("<D:href>{path_only}</D:href>"),
+                    )
+                    .replace(
+                        "<D:prop>",
+                        "<D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype>",
+                    );
                 ("207 Multi-Status", None, body.into_bytes())
             }
             "PROPFIND" => ("207 Multi-Status", None, MULTISTATUS.as_bytes().to_vec()),

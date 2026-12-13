@@ -36,7 +36,7 @@
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result, anyhow};
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use quick_xml::escape::resolve_xml_entity;
 use quick_xml::events::Event as XmlEvent;
 use quick_xml::name::{Namespace, ResolveResult};
@@ -201,15 +201,19 @@ impl CaldavSink {
     }
 
     async fn discover_collections(&self) -> Result<Collections> {
-        let (principal, base_is_calendar) = self.discover_principal().await?;
+        let (principal, base_calendar) = self.discover_principal().await?;
         debug!(principal, "discovered current-user-principal");
         let schedule_inbox = self.discover_schedule_inbox(&principal).await?;
         debug!(schedule_inbox, "discovered schedule inbox");
-        let default_calendar = if base_is_calendar {
-            info!(calendar = %self.base_url, "the CalDAV URL is a calendar; filing events there");
-            self.base_url.clone()
-        } else {
-            self.discover_default_calendar(&schedule_inbox).await?
+        let default_calendar = match base_calendar {
+            Some(calendar) => {
+                info!(
+                    calendar,
+                    "the CalDAV URL is a calendar; filing events there"
+                );
+                calendar
+            }
+            None => self.discover_default_calendar(&schedule_inbox).await?,
         };
         debug!(default_calendar, "discovered default calendar");
         Ok(Collections {
@@ -218,21 +222,34 @@ impl CaldavSink {
         })
     }
 
-    /// The current user's principal, and whether the base URL is itself a
-    /// calendar collection (asked in the same PROPFIND).
-    async fn discover_principal(&self) -> Result<(String, bool)> {
+    /// The current user's principal, and the base URL if it is a calendar
+    /// collection (asked in the same PROPFIND). That is the URL the
+    /// PROPFIND ended up at, so a calendar behind a redirect is found and
+    /// filed into.
+    async fn discover_principal(&self) -> Result<(String, Option<String>)> {
         const BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <propfind xmlns="DAV:">
   <prop><current-user-principal/><resourcetype/></prop>
 </propfind>"#;
-        let xml = self.propfind(&self.base_url, 0, BODY).await?;
-        let href = extract_first_property_href(&xml, &[("DAV:", "current-user-principal")])
-            .ok_or_else(|| missing_property("current-user-principal", &self.base_url, &xml))?;
+        let (mut probed, xml) = self.propfind(&self.base_url, 0, BODY).await?;
+        // Keep the configured user on a redirected URL, as on a resolved one.
         let base = Url::parse(&self.base_url)
             .with_context(|| format!("parsing CalDAV base {}", self.base_url))?;
-        let is_calendar = resourcetype_is_calendar(&xml, &base)
-            .with_context(|| format!("CalDAV PROPFIND on {}", self.base_url))?;
-        Ok((self.resolve(&self.base_url, &href)?, is_calendar))
+        // Credentials go with every later request, so never to another
+        // origin (host, port, or a downgrade to http).
+        if probed.origin() != base.origin() {
+            anyhow::bail!(
+                "CalDAV URL {} redirects to another origin: {probed}",
+                self.base_url
+            );
+        }
+        let _ = probed.set_username(base.username());
+        let href = extract_first_property_href(&xml, &[("DAV:", "current-user-principal")])
+            .ok_or_else(|| missing_property("current-user-principal", probed.as_str(), &xml))?;
+        let is_calendar = resourcetype_is_calendar(&xml, &probed)
+            .with_context(|| format!("CalDAV PROPFIND on {probed}"))?;
+        let principal = self.resolve(probed.as_str(), &href)?;
+        Ok((principal, is_calendar.then(|| probed.to_string())))
     }
 
     async fn discover_schedule_inbox(&self, principal_url: &str) -> Result<String> {
@@ -240,7 +257,7 @@ impl CaldavSink {
 <propfind xmlns="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
   <prop><C:schedule-inbox-URL/></prop>
 </propfind>"#;
-        let xml = self.propfind(principal_url, 0, BODY).await?;
+        let (_, xml) = self.propfind(principal_url, 0, BODY).await?;
         let inbox = extract_first_property_href(
             &xml,
             &[("urn:ietf:params:xml:ns:caldav", "schedule-inbox-URL")],
@@ -254,7 +271,7 @@ impl CaldavSink {
 <propfind xmlns="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
   <prop><C:schedule-default-calendar-URL/></prop>
 </propfind>"#;
-        let xml = self.propfind(inbox_url, 0, BODY).await?;
+        let (_, xml) = self.propfind(inbox_url, 0, BODY).await?;
         let href = extract_first_property_href(
             &xml,
             &[(
@@ -266,9 +283,10 @@ impl CaldavSink {
         self.resolve(inbox_url, &href)
     }
 
-    /// Send a PROPFIND and return the response body. Only 207 Multi-Status
-    /// (RFC 4918) counts as success.
-    async fn propfind(&self, url: &str, depth: u8, body: &str) -> Result<String> {
+    /// Send a PROPFIND and return the URL that answered it (after any
+    /// redirects) and the response body. Only 207 Multi-Status (RFC 4918)
+    /// counts as success.
+    async fn propfind(&self, url: &str, depth: u8, body: &str) -> Result<(Url, String)> {
         let body = body.to_string();
         debug!(url, depth, "PROPFIND");
         let response = http_auth::send_with_auth_retry(&self.client, &self.auth, |client| {
@@ -296,10 +314,12 @@ impl CaldavSink {
                 truncate(&text, 200)
             );
         }
-        response
+        let answered = response.url().clone();
+        let text = response
             .text()
             .await
-            .with_context(|| format!("reading PROPFIND {url} body"))
+            .with_context(|| format!("reading PROPFIND {url} body"))?;
+        Ok((answered, text))
     }
 
     /// Resolve a (possibly relative) href against a base URL, preserving
@@ -435,11 +455,19 @@ fn resourcetype_is_calendar(xml: &str, url: &Url) -> Result<bool> {
     let mut href = String::new();
     let mut status = String::new();
     let mut calendar_in_propstat = false;
+    let mut resourcetype_in_propstat = false;
     let mut calendar_in_response = false;
+    let mut seen_root = false;
+    let mut matched = false;
     loop {
         match reader.read_resolved_event_into(&mut buf) {
             Err(e) => return Err(anyhow!("unparseable PROPFIND response: {e}")),
-            Ok((_, XmlEvent::Eof)) => return Ok(false),
+            // A response cut short must not read as "not a calendar", which
+            // would quietly file into the default calendar.
+            Ok((_, XmlEvent::Eof)) if !seen_root || !open.is_empty() => {
+                return Err(anyhow!("PROPFIND response ends before it is complete"));
+            }
+            Ok((_, XmlEvent::Eof)) => return Ok(matched),
             Ok((ns, event @ (XmlEvent::Start(_) | XmlEvent::Empty(_)))) => {
                 let (XmlEvent::Start(e) | XmlEvent::Empty(e)) = &event else {
                     unreachable!()
@@ -450,6 +478,12 @@ fn resourcetype_is_calendar(xml: &str, url: &Url) -> Result<bool> {
                     && local == "calendar"
                 {
                     calendar_in_propstat = true;
+                }
+                if ns_matches(&ns, "DAV:")
+                    && local == "resourcetype"
+                    && open.last().is_some_and(|parent| parent == "prop")
+                {
+                    resourcetype_in_propstat = true;
                 }
                 let name = if ns_matches(&ns, "DAV:") {
                     local
@@ -464,16 +498,23 @@ fn resourcetype_is_calendar(xml: &str, url: &Url) -> Result<bool> {
                     "propstat" => {
                         status.clear();
                         calendar_in_propstat = false;
+                        resourcetype_in_propstat = false;
                     }
                     _ => {}
                 }
                 // A self-closing element opens nothing: a `<resourcetype/>`
                 // must not take the next element in.
+                seen_root = true;
                 if matches!(event, XmlEvent::Start(_)) {
                     open.push(name);
                 }
             }
             Ok((_, XmlEvent::Text(text))) => match parent_and_child(&open) {
+                ("response", "href") => href.push_str(text.as_ref()),
+                ("propstat", "status") => status.push_str(text.as_ref()),
+                _ => {}
+            },
+            Ok((_, XmlEvent::CData(text))) => match parent_and_child(&open) {
                 ("response", "href") => href.push_str(text.as_ref()),
                 ("propstat", "status") => status.push_str(text.as_ref()),
                 _ => {}
@@ -495,10 +536,15 @@ fn resourcetype_is_calendar(xml: &str, url: &Url) -> Result<bool> {
                         .split_whitespace()
                         .nth(1)
                         .is_some_and(|code| code.starts_with('2'));
+                    // The server could not say what the resource is: guessing
+                    // "not a calendar" would file into the default calendar.
+                    if !ok && resourcetype_in_propstat {
+                        anyhow::bail!("PROPFIND could not report resourcetype: {}", status.trim());
+                    }
                     calendar_in_response |= ok && calendar_in_propstat;
                 }
                 Some("response") if calendar_in_response && same_resource(url, href.trim()) => {
-                    return Ok(true);
+                    matched = true;
                 }
                 _ => {}
             },
@@ -516,17 +562,50 @@ fn parent_and_child(open: &[String]) -> (&str, &str) {
     }
 }
 
-/// Whether `href`, resolved against `url`, names the same path, ignoring
-/// a trailing slash and percent-encoding differences.
+/// Whether `href`, resolved against `url`, names the same resource:
+/// same origin, same path up to a trailing slash and the escaping of
+/// characters that mean the same either way (an escaped `/` stays
+/// distinct from a real one),
+/// and the same query unless the href leaves the query out.
 fn same_resource(url: &Url, href: &str) -> bool {
-    let path = |u: &Url| {
-        percent_decode_str(u.path())
-            .decode_utf8_lossy()
-            .trim_end_matches('/')
-            .to_string()
+    if href.is_empty() {
+        return false;
+    }
+    let Ok(resolved) = url.join(href) else {
+        return false;
     };
-    url.join(href)
-        .is_ok_and(|resolved| path(&resolved) == path(url))
+    resolved.origin() == url.origin()
+        && normalize_path(resolved.path()) == normalize_path(url.path())
+        && (resolved.query().is_none() || resolved.query() == url.query())
+}
+
+/// `path` with escaped path characters (RFC 3986 `pchar`: unreserved,
+/// sub-delims, `:` and `@`) decoded, other escapes (`%2F`, `%25`, `%3F`,
+/// `%23`, non-ASCII) in upper case, and no trailing slash.
+fn normalize_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let mut rest = path;
+    while let Some(i) = rest.find('%') {
+        out.push_str(&rest[..i]);
+        let escape = rest.get(i + 1..i + 3);
+        match escape.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+            Some(byte) if byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@".contains(&byte) => {
+                out.push(byte as char);
+                rest = &rest[i + 3..];
+            }
+            Some(_) => {
+                out.push('%');
+                out.push_str(&escape.unwrap().to_ascii_uppercase());
+                rest = &rest[i + 3..];
+            }
+            None => {
+                out.push('%');
+                rest = &rest[i + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out.trim_end_matches('/').to_string()
 }
 
 /// `true` when a quick-xml resolved namespace matches `wanted` (URI form
@@ -590,9 +669,11 @@ SUMMARY:{summary}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
     #[test]
     fn calendar_base_url_takes_plain_events_and_inbox_takes_invitations() {
         let server = FakeDav::start();
-        server.serve_base_as_calendar();
+        // The configured URL redirects to the calendar, keeping its query.
+        server.redirect("/old/", "/from-mail/?tenant=me");
+        server.serve_as_calendar("/from-mail/");
         let sink = CaldavSink::new(
-            format!("{}?tenant=me", server.base_url),
+            format!("{}old/?tenant=me", server.base_url),
             Some("u".into()),
             Some("p".into()),
             test_handle(),
@@ -601,9 +682,10 @@ SUMMARY:{summary}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
 
         let plain = event("Train", None);
         sink.file(&plain).unwrap();
-        // The filename goes on the path; the query stays the query.
+        // Filed where the redirect led; the filename goes on the path and
+        // the query stays the query.
         assert_eq!(
-            server.resource("/train-1.ics?tenant=me").unwrap(),
+            server.resource("/from-mail/train-1.ics?tenant=me").unwrap(),
             plain.body.as_bytes()
         );
         assert!(server.resource("/calendar/train-1.ics").is_none());
@@ -619,12 +701,20 @@ SUMMARY:Meeting\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
         assert!(server.resource("/inbox/meeting-1.ics").is_some());
 
         // One PROPFIND on the base URL answers both questions.
-        let propfinds = server
+        let propfinds: Vec<_> = server
             .requests()
             .into_iter()
             .filter(|r| r.starts_with("PROPFIND "))
-            .count();
-        assert_eq!(propfinds, 2, "base URL, then the principal");
+            .collect();
+        assert_eq!(
+            propfinds,
+            [
+                "PROPFIND /old/?tenant=me",
+                "PROPFIND /from-mail/?tenant=me",
+                "PROPFIND /principal/"
+            ],
+            "base URL (redirected), then the principal"
+        );
     }
 
     #[test]
@@ -959,14 +1049,57 @@ SUMMARY:Meeting\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
             "<D:resourcetype/><C:calendar/>",
         );
         assert!(!is_calendar(&empty).unwrap());
-        // Nor in a propstat that reports a failure.
-        let failed = calendar.replace("200 OK", "403 Forbidden");
-        assert!(!is_calendar(&failed).unwrap());
+        // A propstat that failed to report resourcetype is an error, since
+        // "not a calendar" would file elsewhere.
+        let failed = calendar.replace("200 OK", "503 Service Unavailable");
+        assert!(is_calendar(&failed).is_err());
+        // A calendar marker only counts from a successful propstat.
+        let elsewhere_failed = home.replace(
+            "</D:propstat>",
+            "</D:propstat><D:propstat><D:prop><C:calendar/></D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>",
+        );
+        assert!(!is_calendar(&elsewhere_failed).unwrap());
+        // CDATA counts as text.
+        let cdata = calendar.replace("HTTP/1.1 200 OK", "<![CDATA[HTTP/1.1 200 OK]]>");
+        assert!(is_calendar(&cdata).unwrap());
         // Nor for another resource.
         let other = calendar.replace("mail%73ift", "personal");
         assert!(!is_calendar(&other).unwrap());
         // A broken response is an error, not "not a calendar".
         assert!(is_calendar("<D:multistatus xmlns:D=\"DAV:\"><D:resourcetype></D:x>").is_err());
+        // So is one cut off between tags, before or after the response.
+        for cut in ["</D:href>", "</D:response>"] {
+            let end = calendar.find(cut).unwrap() + cut.len();
+            assert!(is_calendar(&calendar[..end]).is_err(), "cut after {cut}");
+            assert!(is_calendar(&home[..home.find(cut).unwrap() + cut.len()]).is_err());
+        }
+    }
+
+    #[test]
+    fn same_resource_keeps_distinct_resources_apart() {
+        let url = Url::parse("https://cal.example.org/dav/team%2Fbookings/?tenant=me").unwrap();
+        assert!(same_resource(&url, "/dav/team%2fbookings"));
+        assert!(same_resource(&url, "/dav/te%61m%2Fbookings/?tenant=me"));
+        assert!(same_resource(
+            &url,
+            "https://cal.example.org/dav/team%2Fbookings/"
+        ));
+        let at = Url::parse("https://cal.example.org/dav/alice@example.com/mailsift/").unwrap();
+        assert!(same_resource(&at, "/dav/alice%40example.com/mailsift/"));
+        assert!(!same_resource(&url, ""));
+        // An escaped slash is not a path separator.
+        assert!(!same_resource(&url, "/dav/team/bookings/"));
+        // An explicit, different query is another resource.
+        assert!(!same_resource(&url, "/dav/team%2Fbookings/?tenant=you"));
+        // So is another origin.
+        assert!(!same_resource(
+            &url,
+            "https://other.example.org/dav/team%2Fbookings/"
+        ));
+        assert!(!same_resource(
+            &url,
+            "http://cal.example.org/dav/team%2Fbookings/"
+        ));
     }
 
     #[test]
