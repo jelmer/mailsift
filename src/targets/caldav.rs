@@ -36,7 +36,7 @@
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result, anyhow};
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use quick_xml::escape::resolve_xml_entity;
 use quick_xml::events::Event as XmlEvent;
 use quick_xml::name::{Namespace, ResolveResult};
@@ -128,7 +128,7 @@ impl CaldavSink {
         } else {
             &collections.default_calendar
         };
-        let url = event_url(collection, &event.uid);
+        let url = event_url(collection, &event.uid)?;
         for _ in 0..http_auth::MAX_UPDATE_ATTEMPTS {
             // Without a date there is nothing to order by: spare the
             // GET and replace whatever is there.
@@ -228,7 +228,9 @@ impl CaldavSink {
         let xml = self.propfind(&self.base_url, 0, BODY).await?;
         let href = extract_first_property_href(&xml, &[("DAV:", "current-user-principal")])
             .ok_or_else(|| missing_property("current-user-principal", &self.base_url, &xml))?;
-        let is_calendar = resourcetype_is_calendar(&xml)
+        let base = Url::parse(&self.base_url)
+            .with_context(|| format!("parsing CalDAV base {}", self.base_url))?;
+        let is_calendar = resourcetype_is_calendar(&xml, &base)
             .with_context(|| format!("CalDAV PROPFIND on {}", self.base_url))?;
         Ok((self.resolve(&self.base_url, &href)?, is_calendar))
     }
@@ -314,10 +316,19 @@ impl CaldavSink {
     }
 }
 
-fn event_url(collection: &str, uid: &str) -> String {
-    let sep = if collection.ends_with('/') { "" } else { "/" };
-    let encoded = utf8_percent_encode(uid, UID_PATH_SEGMENT);
-    format!("{collection}{sep}{encoded}.ics")
+/// `<collection>/<UID>.ics`, appended to the collection URL's path so a
+/// query string stays a query string.
+fn event_url(collection: &str, uid: &str) -> Result<String> {
+    let mut url = Url::parse(collection)
+        .with_context(|| format!("parsing CalDAV collection {collection}"))?;
+    let sep = if url.path().ends_with('/') { "" } else { "/" };
+    let path = format!(
+        "{}{sep}{}.ics",
+        url.path(),
+        utf8_percent_encode(uid, UID_PATH_SEGMENT)
+    );
+    url.set_path(&path);
+    Ok(url.into())
 }
 
 /// `true` when the enclosing calendar carries `METHOD:REQUEST`, the iMIP
@@ -410,42 +421,112 @@ fn extract_first_property_href(xml: &str, wanted: &[(&str, &str)]) -> Option<Str
     }
 }
 
-/// Whether a PROPFIND response's `DAV:resourcetype` names a
-/// `CALDAV:calendar`. A malformed response is an error, not `false`:
-/// `false` files events into the user's default calendar instead.
-fn resourcetype_is_calendar(xml: &str) -> Result<bool> {
+/// Whether a PROPFIND response says `url` is a calendar collection: its
+/// `<response>` has a successful (2xx) `<propstat>` whose
+/// `DAV:resourcetype` names a `CALDAV:calendar`. A 207 can report a
+/// property as failed, and can describe other resources, so neither of
+/// those counts. A malformed response is an error, not `false`: `false`
+/// files events into the user's default calendar instead.
+fn resourcetype_is_calendar(xml: &str, url: &Url) -> Result<bool> {
     let mut reader = NsReader::from_str(xml);
     let mut buf = Vec::new();
-    let mut in_resourcetype = false;
+    // Open DAV: elements by lowercased local name; other namespaces as "".
+    let mut open: Vec<String> = Vec::new();
+    let mut href = String::new();
+    let mut status = String::new();
+    let mut calendar_in_propstat = false;
+    let mut calendar_in_response = false;
     loop {
         match reader.read_resolved_event_into(&mut buf) {
             Err(e) => return Err(anyhow!("unparseable PROPFIND response: {e}")),
             Ok((_, XmlEvent::Eof)) => return Ok(false),
-            // Only a start tag opens resourcetype: a self-closing
-            // <resourcetype/> has no end event to close it again.
-            Ok((ns, XmlEvent::Start(e)))
-                if ns_matches(&ns, "DAV:")
-                    && e.local_name().as_ref().eq_ignore_ascii_case("resourcetype") =>
-            {
-                in_resourcetype = true;
-            }
-            Ok((ns, XmlEvent::Start(e) | XmlEvent::Empty(e)))
-                if in_resourcetype
+            Ok((ns, event @ (XmlEvent::Start(_) | XmlEvent::Empty(_)))) => {
+                let (XmlEvent::Start(e) | XmlEvent::Empty(e)) = &event else {
+                    unreachable!()
+                };
+                let local = e.local_name().as_ref().to_ascii_lowercase();
+                if open.last().is_some_and(|parent| parent == "resourcetype")
                     && ns_matches(&ns, "urn:ietf:params:xml:ns:caldav")
-                    && e.local_name().as_ref().eq_ignore_ascii_case("calendar") =>
-            {
-                return Ok(true);
+                    && local == "calendar"
+                {
+                    calendar_in_propstat = true;
+                }
+                let name = if ns_matches(&ns, "DAV:") {
+                    local
+                } else {
+                    String::new()
+                };
+                match name.as_str() {
+                    "response" => {
+                        href.clear();
+                        calendar_in_response = false;
+                    }
+                    "propstat" => {
+                        status.clear();
+                        calendar_in_propstat = false;
+                    }
+                    _ => {}
+                }
+                // A self-closing element opens nothing: a `<resourcetype/>`
+                // must not take the next element in.
+                if matches!(event, XmlEvent::Start(_)) {
+                    open.push(name);
+                }
             }
-            Ok((ns, XmlEvent::End(e)))
-                if ns_matches(&ns, "DAV:")
-                    && e.local_name().as_ref().eq_ignore_ascii_case("resourcetype") =>
+            Ok((_, XmlEvent::Text(text))) => match parent_and_child(&open) {
+                ("response", "href") => href.push_str(text.as_ref()),
+                ("propstat", "status") => status.push_str(text.as_ref()),
+                _ => {}
+            },
+            Ok((_, XmlEvent::GeneralRef(reference)))
+                if parent_and_child(&open) == ("response", "href") =>
             {
-                in_resourcetype = false;
+                match reference.resolve_char_ref() {
+                    Ok(Some(ch)) => href.push(ch),
+                    _ => href.push_str(
+                        resolve_xml_entity(reference.as_ref())
+                            .ok_or_else(|| anyhow!("unknown entity in PROPFIND href"))?,
+                    ),
+                }
             }
+            Ok((_, XmlEvent::End(_))) => match open.pop().as_deref() {
+                Some("propstat") => {
+                    let ok = status
+                        .split_whitespace()
+                        .nth(1)
+                        .is_some_and(|code| code.starts_with('2'));
+                    calendar_in_response |= ok && calendar_in_propstat;
+                }
+                Some("response") if calendar_in_response && same_resource(url, href.trim()) => {
+                    return Ok(true);
+                }
+                _ => {}
+            },
             _ => {}
         }
         buf.clear();
     }
+}
+
+/// The two innermost open elements.
+fn parent_and_child(open: &[String]) -> (&str, &str) {
+    match open {
+        [.., parent, child] => (parent, child),
+        _ => ("", ""),
+    }
+}
+
+/// Whether `href`, resolved against `url`, names the same path, ignoring
+/// a trailing slash and percent-encoding differences.
+fn same_resource(url: &Url, href: &str) -> bool {
+    let path = |u: &Url| {
+        percent_decode_str(u.path())
+            .decode_utf8_lossy()
+            .trim_end_matches('/')
+            .to_string()
+    };
+    url.join(href)
+        .is_ok_and(|resolved| path(&resolved) == path(url))
 }
 
 /// `true` when a quick-xml resolved namespace matches `wanted` (URI form
@@ -510,12 +591,19 @@ SUMMARY:{summary}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
     fn calendar_base_url_takes_plain_events_and_inbox_takes_invitations() {
         let server = FakeDav::start();
         server.serve_base_as_calendar();
-        let sink = sink(&server);
+        let sink = CaldavSink::new(
+            format!("{}?tenant=me", server.base_url),
+            Some("u".into()),
+            Some("p".into()),
+            test_handle(),
+        )
+        .unwrap();
 
         let plain = event("Train", None);
         sink.file(&plain).unwrap();
+        // The filename goes on the path; the query stays the query.
         assert_eq!(
-            server.resource("/train-1.ics").unwrap(),
+            server.resource("/train-1.ics?tenant=me").unwrap(),
             plain.body.as_bytes()
         );
         assert!(server.resource("/calendar/train-1.ics").is_none());
@@ -716,7 +804,8 @@ SUMMARY:Meeting\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
             event_url(
                 "https://cal.example.org/dav/jelmer/calendar/",
                 "flight-fr1234@mailsift",
-            ),
+            )
+            .unwrap(),
             "https://cal.example.org/dav/jelmer/calendar/flight-fr1234%40mailsift.ics"
         );
     }
@@ -727,7 +816,8 @@ SUMMARY:Meeting\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
             event_url(
                 "https://cal.example.org/dav/jelmer/calendar",
                 "flight-fr1234",
-            ),
+            )
+            .unwrap(),
             "https://cal.example.org/dav/jelmer/calendar/flight-fr1234.ics"
         );
     }
@@ -848,30 +938,35 @@ SUMMARY:Meeting\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
         let calendar = r#"<?xml version="1.0" encoding="utf-8"?>
 <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
   <D:response>
-    <D:href>/calendars/jelmer/mailsift/</D:href>
+    <D:href>/calendars/jelmer/mail%73ift/</D:href>
     <D:propstat>
       <D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype></D:prop>
       <D:status>HTTP/1.1 200 OK</D:status>
     </D:propstat>
   </D:response>
 </D:multistatus>"#;
-        assert!(resourcetype_is_calendar(calendar).unwrap());
+        let url = Url::parse("https://cal.example.org/calendars/jelmer/mailsift").unwrap();
+        let is_calendar = |xml: &str| resourcetype_is_calendar(xml, &url);
+        assert!(is_calendar(calendar).unwrap());
         let home = calendar.replace("<C:calendar/>", "");
-        assert!(!resourcetype_is_calendar(&home).unwrap());
+        assert!(!is_calendar(&home).unwrap());
         // A calendar element outside resourcetype doesn't count.
         let elsewhere = home.replace("<D:prop>", "<D:prop><C:calendar/>");
-        assert!(!resourcetype_is_calendar(&elsewhere).unwrap());
+        assert!(!is_calendar(&elsewhere).unwrap());
         // Nor after a self-closing resourcetype, which has no end tag.
         let empty = calendar.replace(
             "<D:resourcetype><D:collection/><C:calendar/></D:resourcetype>",
             "<D:resourcetype/><C:calendar/>",
         );
-        assert!(!resourcetype_is_calendar(&empty).unwrap());
+        assert!(!is_calendar(&empty).unwrap());
+        // Nor in a propstat that reports a failure.
+        let failed = calendar.replace("200 OK", "403 Forbidden");
+        assert!(!is_calendar(&failed).unwrap());
+        // Nor for another resource.
+        let other = calendar.replace("mail%73ift", "personal");
+        assert!(!is_calendar(&other).unwrap());
         // A broken response is an error, not "not a calendar".
-        assert!(
-            resourcetype_is_calendar("<D:multistatus xmlns:D=\"DAV:\"><D:resourcetype></D:x>")
-                .is_err()
-        );
+        assert!(is_calendar("<D:multistatus xmlns:D=\"DAV:\"><D:resourcetype></D:x>").is_err());
     }
 
     #[test]
