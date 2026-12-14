@@ -15,8 +15,7 @@ use std::fmt;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, Offset, TimeZone, Utc};
-use chrono_tz::Tz;
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, Timelike, Utc};
 use icalendar::{Calendar, Component, DatePerhapsTime, Event, EventLike, EventStatus};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -357,7 +356,7 @@ impl Address {
 ///   timeZone=..., style=...)` wrapper; the year is two digits and
 ///   we treat it as `20YY` (Tebi appeared after the millennium and
 ///   there's no graceful way to disambiguate)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 enum DateTimeField {
     Zoned(DateTime<FixedOffset>),
     Floating(NaiveDateTime),
@@ -481,49 +480,26 @@ pub fn convert_file(path: &Path) -> Result<Vec<SingleEvent>> {
 /// `Unknown` types or for cases where the required date/time isn't
 /// parseable.
 fn render(r: Reservation) -> Option<SingleEvent> {
-    // A flight's departure as given, before it is read in the airport's
-    // zone: the fallback UID hashes this, so it stays what it was.
-    let mut uid_time = None;
+    // Flight times are read in their airports' zones only after the UID
+    // is made, so the fallback UID hashes the times as given.
+    let zoned = match &r {
+        Reservation::Flight(f) => Some(flight_times(&f.reservation_for)),
+        _ => None,
+    };
     let (prefix, summary, dtstart, dtend, location, id, leg) = match r {
         Reservation::Flight(f) => {
             let leg = flight_leg_code(&f.reservation_for);
             let summary = flight_summary(&f.reservation_for);
             let dep_label = airport_label(f.reservation_for.departure_airport.as_ref());
-            let mut dep_tz = airport_time_zone(f.reservation_for.departure_airport.as_ref());
-            let mut arr_tz = airport_time_zone(f.reservation_for.arrival_airport.as_ref());
-            // Zone both ends or neither: a UTC start with a floating end
-            // is invalid (RFC 5545) and can read as ending before it starts.
-            if f.reservation_for.arrival_time.is_some() && (dep_tz.is_none() || arr_tz.is_none()) {
-                (dep_tz, arr_tz) = (None, None);
-            }
-            let fix_offsets = airline_code(&f.reservation_for).is_some_and(|code| {
-                LOCAL_CLOCK_AIRLINES
-                    .iter()
-                    .any(|a| a.eq_ignore_ascii_case(code))
-            });
-            uid_time = Some(f.reservation_for.departure_time.clone());
-            let departure =
-                in_airport_zone(f.reservation_for.departure_time, dep_tz, fix_offsets, None);
-            let not_before = match &departure {
-                DateTimeField::Zoned(dt) => Some(*dt),
-                _ => None,
-            };
-            let arrival = f
-                .reservation_for
-                .arrival_time
-                .clone()
-                .map(|t| in_airport_zone(t, arr_tz, fix_offsets, not_before));
-            // A clock time in a spring-forward gap stays floating; then
-            // the other end must too.
-            let zoned = |t: &DateTimeField| matches!(t, DateTimeField::Zoned(_));
-            let (departure, arrival) = match &arrival {
-                Some(a) if zoned(a) != zoned(&departure) => (
-                    uid_time.clone().expect("set above"),
-                    f.reservation_for.arrival_time,
-                ),
-                _ => (departure, arrival),
-            };
-            ("flight", summary, departure, arrival, dep_label, f.id, leg)
+            (
+                "flight",
+                summary,
+                f.reservation_for.departure_time,
+                f.reservation_for.arrival_time,
+                dep_label,
+                f.id,
+                leg,
+            )
         }
         Reservation::Train(t) => line_event("Train", t),
         Reservation::Bus(b) => line_event("Bus", b),
@@ -635,13 +611,8 @@ fn render(r: Reservation) -> Option<SingleEvent> {
         Reservation::Unknown => return None,
     };
 
-    let uid = uid_for(
-        prefix,
-        &id,
-        leg.as_deref(),
-        &summary,
-        uid_time.as_ref().unwrap_or(&dtstart),
-    );
+    let uid = uid_for(prefix, &id, leg.as_deref(), &summary, &dtstart);
+    let (dtstart, dtend) = zoned.unwrap_or((dtstart, dtend));
     // The event keeps its UID so it replaces the booked one. Not every
     // client shows STATUS, so the summary says it too.
     let cancelled = id.is_cancelled();
@@ -802,7 +773,7 @@ fn line_event(
 
 /// The airport's time zone, from its IATA code (or, like the label, the
 /// identifier standing in for it).
-fn airport_time_zone(place: Option<&Place>) -> Option<Tz> {
+fn airport_time_zone(place: Option<&Place>) -> Option<jiff::tz::TimeZone> {
     let place = place?;
     [place.iata_code.as_deref(), place.identifier.as_deref()]
         .into_iter()
@@ -810,58 +781,99 @@ fn airport_time_zone(place: Option<&Place>) -> Option<Tz> {
         .find_map(crate::airports::time_zone)
 }
 
-/// Airlines whose markup copies each airport's local clock time but not
-/// its offset: Alaska stamps a Hawaii departure with -07:00 and keeps
-/// summer offsets after the DST change. Only for these is an offset
-/// that disagrees with the airport taken to be wrong; from anyone else
-/// it may be a correct instant written in another zone.
-const LOCAL_CLOCK_AIRLINES: &[&str] = &["AS"];
+/// A flight's departure and arrival, each read in its airport's zone.
+fn flight_times(f: &Flight) -> (DateTimeField, Option<DateTimeField>) {
+    let mut dep_tz = airport_time_zone(f.departure_airport.as_ref());
+    let mut arr_tz = airport_time_zone(f.arrival_airport.as_ref());
+    // Zone both ends or neither: a UTC start with a floating end
+    // is invalid (RFC 5545) and can read as ending before it starts.
+    if f.arrival_time.is_some() && (dep_tz.is_none() || arr_tz.is_none()) {
+        (dep_tz, arr_tz) = (None, None);
+    }
+    // Alaska's markup copies each airport's local clock time but not its
+    // offset: it stamps a Hawaii departure with -07:00 and keeps summer
+    // offsets after the DST change. Only for it is an offset that
+    // disagrees with the airport taken to be wrong; from anyone else it
+    // may be a correct instant written in another zone.
+    let fix_offsets = airline_code(f).is_some_and(|code| code.eq_ignore_ascii_case("AS"));
+    let departure = in_airport_zone(f.departure_time, dep_tz.as_ref(), fix_offsets, None);
+    let not_before = match departure {
+        DateTimeField::Zoned(dt) => Some(dt),
+        _ => None,
+    };
+    let arrival = f
+        .arrival_time
+        .map(|t| in_airport_zone(t, arr_tz.as_ref(), fix_offsets, not_before));
+    // A clock time in a spring-forward gap stays floating; then the
+    // other end must too.
+    let zoned = |t: &DateTimeField| matches!(t, DateTimeField::Zoned(_));
+    match &arrival {
+        Some(a) if zoned(a) != zoned(&departure) => (f.departure_time, f.arrival_time),
+        _ => (departure, arrival),
+    }
+}
 
 /// A flight time read in its airport's time zone.
 ///
 /// Airlines print departure and arrival times in each airport's local
 /// time. A floating time gets the airport's zone. With `fix_offsets`
-/// (see [`LOCAL_CLOCK_AIRLINES`]), a time whose offset is not the
-/// airport's at that moment is read as a clock time in the airport's
-/// zone too, unless the offset is UTC, which is how a sender states an
-/// exact instant. A clock time inside a spring-forward gap is left
-/// alone; one in the repeated hour of a fall-back takes the first
-/// reading not before `not_before` (the departure, for an arrival).
+/// (see [`flight_times`]), a time whose offset is not the airport's at
+/// that moment is read as a clock time in the airport's zone too, unless
+/// the offset is UTC, which is how a sender states an exact instant. A
+/// clock time inside a spring-forward gap is left alone; one in the
+/// repeated hour of a fall-back takes the first reading not before
+/// `not_before` (the departure, for an arrival).
 fn in_airport_zone(
     t: DateTimeField,
-    tz: Option<Tz>,
+    tz: Option<&jiff::tz::TimeZone>,
     fix_offsets: bool,
     not_before: Option<DateTime<FixedOffset>>,
 ) -> DateTimeField {
+    use jiff::tz::AmbiguousOffset;
     let Some(tz) = tz else { return t };
-    let wall = match &t {
+    let wall = match t {
         DateTimeField::Zoned(_) if !fix_offsets => return t,
         DateTimeField::Zoned(dt) if dt.offset().local_minus_utc() == 0 => return t,
         // An offset the airport did have at that moment stands, unless it
         // puts an arrival before the departure: on a fall-back night a
         // stale summer offset is valid for the repeated hour.
         DateTimeField::Zoned(dt)
-            if dt.with_timezone(&tz).offset().fix() == *dt.offset()
-                && !not_before.is_some_and(|min| *dt <= min) =>
+            if jiff::Timestamp::from_second(dt.timestamp())
+                .is_ok_and(|ts| tz.to_offset(ts).seconds() == dt.offset().local_minus_utc())
+                && !not_before.is_some_and(|min| dt <= min) =>
         {
             return t;
         }
         DateTimeField::Zoned(dt) => dt.naive_local(),
-        DateTimeField::Floating(dt) => *dt,
+        DateTimeField::Floating(dt) => dt,
         DateTimeField::Date(_) => return t,
     };
-    let local = match tz.from_local_datetime(&wall) {
-        chrono::LocalResult::Single(local) => local,
-        chrono::LocalResult::Ambiguous(first, second) => {
-            if not_before.is_some_and(|min| first <= min) {
-                second
-            } else {
-                first
-            }
-        }
-        chrono::LocalResult::None => return t,
+    let Ok(civil) = jiff::civil::DateTime::new(
+        wall.year() as i16,
+        wall.month() as i8,
+        wall.day() as i8,
+        wall.hour() as i8,
+        wall.minute() as i8,
+        wall.second() as i8,
+        0,
+    ) else {
+        return t;
     };
-    DateTimeField::Zoned(local.fixed_offset())
+    let at = |offset: jiff::tz::Offset| {
+        FixedOffset::east_opt(offset.seconds())
+            .and_then(|offset| wall.and_local_timezone(offset).single())
+    };
+    let local = match tz.to_ambiguous_timestamp(civil).offset() {
+        AmbiguousOffset::Unambiguous { offset } => at(offset),
+        // `before` is the offset in force before the change, so the
+        // earlier of the two instants.
+        AmbiguousOffset::Fold { before, after } => match at(before) {
+            Some(first) if not_before.is_some_and(|min| first <= min) => at(after),
+            first => first,
+        },
+        AmbiguousOffset::Gap { .. } => None,
+    };
+    local.map_or(t, DateTimeField::Zoned)
 }
 
 fn airport_label(place: Option<&Place>) -> Option<String> {
@@ -1194,6 +1206,29 @@ mod tests {
             "{}",
             ev.body
         );
+    }
+
+    #[test]
+    fn vancouver_is_on_permanent_utc_minus_7_from_november_2026() {
+        // British Columbia stopped changing its clocks (tzdata 2026b):
+        // a December departure from YVR is at -07:00, not -08:00 as in
+        // Seattle.
+        let v = json!({
+            "@type": "FlightReservation",
+            "reservationNumber": "ABC123",
+            "reservationFor": {
+                "@type": "Flight",
+                "flightNumber": "2340",
+                "airline": {"@type": "Airline", "iataCode": "AS"},
+                "departureAirport": {"@type": "Airport", "iataCode": "YVR"},
+                "arrivalAirport": {"@type": "Airport", "iataCode": "SEA"},
+                "departureTime": "2026-12-01T10:00:00",
+                "arrivalTime": "2026-12-01T11:00:00"
+            }
+        });
+        let ev = first(convert(&v).unwrap());
+        assert!(ev.body.contains("DTSTART:20261201T170000Z"), "{}", ev.body);
+        assert!(ev.body.contains("DTEND:20261201T190000Z"), "{}", ev.body);
     }
 
     #[test]

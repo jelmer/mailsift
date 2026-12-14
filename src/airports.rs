@@ -1,26 +1,20 @@
 //! IATA airport code to IANA time zone, from `data/airport-timezones.tsv`.
 
-use std::collections::HashMap;
-use std::sync::OnceLock;
-
-use chrono_tz::Tz;
+use jiff::tz::TimeZone;
 
 const TABLE: &str = include_str!("../data/airport-timezones.tsv");
 
 /// The time zone of the airport with this IATA code, if it is known.
-pub fn time_zone(iata: &str) -> Option<Tz> {
-    static ZONES: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
-    let zones = ZONES.get_or_init(|| {
-        TABLE
-            .lines()
-            .filter(|line| !line.starts_with('#'))
-            .filter_map(|line| line.split_once('\t'))
-            .collect()
-    });
-    zones
-        .get(iata.trim().to_ascii_uppercase().as_str())?
-        .parse()
-        .ok()
+///
+/// The zone's rules come from the system's time zone database, so they
+/// stay as current as the system's tzdata package.
+pub fn time_zone(iata: &str) -> Option<TimeZone> {
+    let iata = iata.trim();
+    let (_, zone) = TABLE
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .find(|(code, _)| code.eq_ignore_ascii_case(iata))?;
+    TimeZone::get(zone).ok()
 }
 
 #[cfg(test)]
@@ -28,17 +22,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_zone_in_the_table_is_known_to_chrono_tz() {
+    fn every_zone_in_the_table_is_known() {
         for line in TABLE.lines().filter(|line| !line.starts_with('#')) {
             let (code, zone) = line.split_once('\t').expect("code<TAB>zone");
-            assert!(zone.parse::<Tz>().is_ok(), "{code}: unknown zone {zone}");
+            assert!(TimeZone::get(zone).is_ok(), "{code}: unknown zone {zone}");
         }
     }
 
     #[test]
     fn looks_up_by_code_in_any_case() {
-        assert_eq!(time_zone("HNL"), Some(chrono_tz::Pacific::Honolulu));
-        assert_eq!(time_zone(" lax "), Some(chrono_tz::America::Los_Angeles));
-        assert_eq!(time_zone("ZZZ"), None);
+        let name = |code| time_zone(code).and_then(|tz| tz.iana_name().map(str::to_owned));
+        assert_eq!(name("HNL").as_deref(), Some("Pacific/Honolulu"));
+        assert_eq!(name(" lax ").as_deref(), Some("America/Los_Angeles"));
+        assert_eq!(name("ZZZ"), None);
     }
 }
