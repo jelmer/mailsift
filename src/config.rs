@@ -95,7 +95,7 @@ pub struct Config {
     /// nothing stay put, and so do messages already in their mailbox. Setting this opens the mailbox read-write; pass
     /// `--no-move` to scan read-only anyway.
     #[serde(default)]
-    pub imap_move: std::collections::BTreeMap<crate::artifacts::Kind, String>,
+    pub imap_move: std::collections::HashMap<crate::artifacts::Kind, String>,
 }
 
 #[derive(Debug, Deserialize)]

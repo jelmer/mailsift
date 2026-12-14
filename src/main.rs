@@ -1802,9 +1802,9 @@ fn run() -> Result<()> {
                 // With --extractor only some extractors run, so what
                 // they file isn't the whole of what a message is about.
                 move_to: &if no_move || !only.is_empty() {
-                    Vec::new()
+                    Default::default()
                 } else {
-                    imap_scan::move_rules(&config.imap_move)
+                    config.imap_move.clone()
                 },
             })
         }
