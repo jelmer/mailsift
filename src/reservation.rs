@@ -725,7 +725,11 @@ fn airport_label(place: Option<&Place>) -> Option<String> {
         .as_deref()
         .or(place.identifier.as_deref())
         .map(str::to_string);
-    let name = place.name.clone();
+    // Some senders repeat the code as the name ("HNL (HNL)").
+    let name = place.name.clone().filter(|n| {
+        code.as_deref()
+            .is_none_or(|c| !n.trim().eq_ignore_ascii_case(c))
+    });
     match (code, name) {
         (Some(c), Some(n)) => Some(format!("{c} ({n})")),
         (Some(c), None) => Some(c),
@@ -1208,5 +1212,28 @@ mod tests {
             "got: {}",
             ev.body
         );
+    }
+
+    #[test]
+    fn an_airport_name_that_repeats_the_code_is_dropped() {
+        let v = json!({
+            "@type": "FlightReservation",
+            "reservationNumber": "ABC123",
+            "reservationFor": {
+                "@type": "Flight",
+                "flightNumber": "1",
+                "airline": {"iataCode": "XA"},
+                "departureAirport": {"iataCode": "HNL", "name": "HNL"},
+                "arrivalAirport": {"iataCode": "LAX", "name": "lax "},
+                "departureTime": "2026-07-20T08:00:00-10:00"
+            }
+        });
+        let ev = first(convert(&v).unwrap());
+        assert!(
+            ev.body.contains("SUMMARY:Flight XA1: HNL -> LAX"),
+            "{}",
+            ev.body
+        );
+        assert!(ev.body.contains("LOCATION:HNL\r\n"), "{}", ev.body);
     }
 }
