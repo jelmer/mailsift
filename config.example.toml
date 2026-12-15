@@ -83,6 +83,10 @@ reservations_dir = "/home/jelmer/Documents/reservations"
 # events_dir. The username can be embedded in the URL
 # (https://jelmer@cal.example.org/) or supplied separately as `user`.
 # Omit both `user` and `password_file` to use Kerberos (gssapi feature).
+# Plain events go to the user's default calendar; point the URL at a
+# calendar collection (e.g. https://cal.example.org/dav/jelmer/mailsift/)
+# to file them into that calendar instead. Invitations still go to the
+# schedule inbox either way.
 [caldav]
 url = "https://jelmer@cal.example.org/"
 password_file = "/etc/mailsift/caldav.pass"

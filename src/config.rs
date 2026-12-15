@@ -163,8 +163,9 @@ pub struct CaldavConfig {
     /// CalDAV server URL. The sink runs PROPFIND requests against this
     /// to discover the current user's principal, schedule inbox, and
     /// default calendar, so the server root (e.g.
-    /// `https://cal.example.org/`) is enough; pointing at a specific
-    /// collection works too.
+    /// `https://cal.example.org/`) is enough. If the URL is a calendar
+    /// collection, plain events are filed into it instead of the default
+    /// calendar.
     pub url: String,
     /// CalDAV username. Optional: when omitted (along with
     /// `password_file`), the sink uses Kerberos/Negotiate auth from the
