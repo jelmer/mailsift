@@ -70,6 +70,19 @@ struct ReservationId {
 }
 
 impl ReservationId {
+    /// The booking reference: the first of reservationNumber,
+    /// reservationId and identifier that isn't blank.
+    fn reference(&self) -> Option<&str> {
+        [
+            &self.reservation_number,
+            &self.reservation_id,
+            &self.identifier,
+        ]
+        .into_iter()
+        .filter_map(|v| v.as_deref().map(str::trim))
+        .find(|v| !v.is_empty())
+    }
+
     fn is_cancelled(&self) -> bool {
         self.reservation_status
             .as_deref()
@@ -594,6 +607,13 @@ fn render(r: Reservation) -> Option<SingleEvent> {
     } else {
         summary
     };
+    // The booking reference is what a traveller reads out at check-in, so
+    // flights show it. Other kinds are left out: a restaurant's
+    // "reservation number" can be an internal UUID (Tebi).
+    let description = (prefix == "flight")
+        .then(|| id.reference())
+        .flatten()
+        .map(|code| format!("Confirmation: {code}"));
     let body = render_ics(
         &uid,
         &dtstart,
@@ -601,6 +621,7 @@ fn render(r: Reservation) -> Option<SingleEvent> {
         &summary,
         location.as_deref(),
         cancelled,
+        description.as_deref(),
     );
     Some(SingleEvent {
         uid,
@@ -759,14 +780,7 @@ fn uid_for(
     summary: &str,
     dtstart: &DateTimeField,
 ) -> String {
-    if let Some(value) = id
-        .reservation_number
-        .as_deref()
-        .or(id.reservation_id.as_deref())
-        .or(id.identifier.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(value) = id.reference() {
         // Legs of one booking (a return flight, a multi-hop train) all
         // share the reservation reference; append the flight number,
         // train number, ... so each leg gets its own UID and doesn't
@@ -799,6 +813,7 @@ fn render_ics(
     summary: &str,
     location: Option<&str>,
     cancelled: bool,
+    description: Option<&str>,
 ) -> String {
     let mut event = Event::new();
     if cancelled {
@@ -816,6 +831,9 @@ fn render_ics(
     }
     if let Some(loc) = location {
         event.location(loc);
+    }
+    if let Some(text) = description {
+        event.description(text);
     }
     let mut calendar = Calendar::new();
     calendar.push(event.done());
@@ -1227,5 +1245,51 @@ mod tests {
             Some("DUB (Dublin)")
         );
         assert_eq!(label(json!({"name": "Dublin"})).as_deref(), Some("Dublin"));
+    }
+
+    fn flight_with(id: serde_json::Value) -> serde_json::Value {
+        let mut v = json!({
+            "@type": "FlightReservation",
+            "reservationFor": {
+                "@type": "Flight",
+                "flightNumber": "1",
+                "airline": {"iataCode": "XA"},
+                "departureAirport": {"iataCode": "LAX"},
+                "arrivalAirport": {"iataCode": "JFK"},
+                "departureTime": "2026-07-20T08:00:00-07:00"
+            }
+        });
+        for (k, val) in id.as_object().unwrap() {
+            v[k] = val.clone();
+        }
+        v
+    }
+
+    #[test]
+    fn a_flight_shows_its_booking_reference() {
+        let ev = first(convert(&flight_with(json!({"reservationNumber": "ABC123"}))).unwrap());
+        assert!(
+            ev.body.contains("DESCRIPTION:Confirmation: ABC123\r\n"),
+            "{}",
+            ev.body
+        );
+    }
+
+    #[test]
+    fn a_blank_reservation_number_falls_through_to_the_id() {
+        let v = flight_with(json!({"reservationNumber": " ", "reservationId": "XYZ789"}));
+        let ev = first(convert(&v).unwrap());
+        assert_eq!(ev.uid, "flight-XYZ789-XA1@mailsift");
+        assert!(
+            ev.body.contains("DESCRIPTION:Confirmation: XYZ789"),
+            "{}",
+            ev.body
+        );
+    }
+
+    #[test]
+    fn a_flight_without_a_reference_has_no_description() {
+        let ev = first(convert(&flight_with(json!({}))).unwrap());
+        assert!(!ev.body.contains("DESCRIPTION"), "{}", ev.body);
     }
 }
