@@ -720,20 +720,17 @@ fn line_event(
 
 fn airport_label(place: Option<&Place>) -> Option<String> {
     let place = place?;
-    let code = place
-        .iata_code
+    let code = place.iata_code.as_deref().or(place.identifier.as_deref());
+    // Drop the name if it matches the code: some senders repeat the
+    // code as the name, which would read "HNL (HNL)".
+    let name = place
+        .name
         .as_deref()
-        .or(place.identifier.as_deref())
-        .map(str::to_string);
-    // Some senders repeat the code as the name ("HNL (HNL)").
-    let name = place.name.clone().filter(|n| {
-        code.as_deref()
-            .is_none_or(|c| !n.trim().eq_ignore_ascii_case(c))
-    });
+        .filter(|n| code.is_none_or(|c| !n.trim().eq_ignore_ascii_case(c)));
     match (code, name) {
         (Some(c), Some(n)) => Some(format!("{c} ({n})")),
-        (Some(c), None) => Some(c),
-        (None, Some(n)) => Some(n),
+        (Some(c), None) => Some(c.to_string()),
+        (None, Some(n)) => Some(n.to_string()),
         (None, None) => None,
     }
 }
