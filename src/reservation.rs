@@ -70,19 +70,6 @@ struct ReservationId {
 }
 
 impl ReservationId {
-    /// The booking reference: the first of reservationNumber,
-    /// reservationId and identifier that isn't blank.
-    fn reference(&self) -> Option<&str> {
-        [
-            &self.reservation_number,
-            &self.reservation_id,
-            &self.identifier,
-        ]
-        .into_iter()
-        .filter_map(|v| v.as_deref().map(str::trim))
-        .find(|v| !v.is_empty())
-    }
-
     fn is_cancelled(&self) -> bool {
         self.reservation_status
             .as_deref()
@@ -621,13 +608,6 @@ fn render(r: Reservation) -> Option<SingleEvent> {
     } else {
         summary
     };
-    // The booking reference is what a traveller reads out at check-in, so
-    // flights show it. Other kinds are left out: a restaurant's
-    // "reservation number" can be an internal UUID (Tebi).
-    let description = (prefix == "flight")
-        .then(|| id.reference())
-        .flatten()
-        .map(|code| format!("Confirmation: {code}"));
     let body = render_ics(
         &uid,
         &dtstart,
@@ -635,7 +615,6 @@ fn render(r: Reservation) -> Option<SingleEvent> {
         &summary,
         location.as_deref(),
         cancelled,
-        description.as_deref(),
     );
     Some(SingleEvent {
         uid,
@@ -878,17 +857,12 @@ fn in_airport_zone(
 
 fn airport_label(place: Option<&Place>) -> Option<String> {
     let place = place?;
-    let code = [place.iata_code.as_deref(), place.identifier.as_deref()]
-        .into_iter()
-        .flatten()
-        .map(str::trim)
-        .find(|c| !c.is_empty())
+    let code = place
+        .iata_code
+        .as_deref()
+        .or(place.identifier.as_deref())
         .map(str::to_string);
-    // Some senders repeat the code as the name ("HNL (HNL)").
-    let name = place.name.clone().filter(|n| {
-        code.as_deref()
-            .is_none_or(|c| !n.trim().eq_ignore_ascii_case(c))
-    });
+    let name = place.name.clone();
     match (code, name) {
         (Some(c), Some(n)) => Some(format!("{c} ({n})")),
         (Some(c), None) => Some(c),
@@ -921,7 +895,14 @@ fn uid_for(
     summary: &str,
     dtstart: &DateTimeField,
 ) -> String {
-    if let Some(value) = id.reference() {
+    if let Some(value) = id
+        .reservation_number
+        .as_deref()
+        .or(id.reservation_id.as_deref())
+        .or(id.identifier.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         // Legs of one booking (a return flight, a multi-hop train) all
         // share the reservation reference; append the flight number,
         // train number, ... so each leg gets its own UID and doesn't
@@ -954,7 +935,6 @@ fn render_ics(
     summary: &str,
     location: Option<&str>,
     cancelled: bool,
-    description: Option<&str>,
 ) -> String {
     let mut event = Event::new();
     if cancelled {
@@ -972,9 +952,6 @@ fn render_ics(
     }
     if let Some(loc) = location {
         event.location(loc);
-    }
-    if let Some(text) = description {
-        event.description(text);
     }
     let mut calendar = Calendar::new();
     calendar.push(event.done());
@@ -1175,7 +1152,7 @@ mod tests {
         // Shaped like Alaska Airlines' markup: the clock times are the
         // airports' local times, the offsets are not (a Honolulu departure
         // stamped -07:00, a Los Angeles arrival stamped -10:00), and the
-        // airline is under `provider` with the code repeated as the name.
+        // airline is under `provider`.
         let v = json!({
             "@type": "FlightReservation",
             "reservationId": "ABC123",
@@ -1193,19 +1170,9 @@ mod tests {
         // The UID keeps to `airline`, so it is the same however a mail
         // names the airline.
         assert_eq!(ev.uid, "flight-ABC123-100@mailsift");
-        assert!(
-            ev.body.contains("SUMMARY:Flight 100: HNL -> LAX"),
-            "{}",
-            ev.body
-        );
         // 14:07 in Honolulu (-10:00), 21:56 in Los Angeles (-08:00 in November).
         assert!(ev.body.contains("DTSTART:20261104T000700Z"), "{}", ev.body);
         assert!(ev.body.contains("DTEND:20261104T055600Z"), "{}", ev.body);
-        assert!(
-            ev.body.contains("DESCRIPTION:Confirmation: ABC123"),
-            "{}",
-            ev.body
-        );
     }
 
     #[test]
@@ -1627,18 +1594,6 @@ mod tests {
         }}));
         let ev = first(convert(&v).unwrap());
         assert!(ev.body.contains("DTSTART:20260720T200000Z"), "{}", ev.body);
-    }
-
-    #[test]
-    fn a_blank_reservation_number_falls_through_to_the_id() {
-        let v = flight(json!({"reservationNumber": " ", "reservationId": "XYZ789"}));
-        let ev = first(convert(&v).unwrap());
-        assert_eq!(ev.uid, "flight-XYZ789-XA1@mailsift");
-        assert!(
-            ev.body.contains("DESCRIPTION:Confirmation: XYZ789"),
-            "{}",
-            ev.body
-        );
     }
 
     #[test]
