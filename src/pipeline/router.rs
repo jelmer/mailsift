@@ -22,39 +22,41 @@ use crate::targets::{
     reservations, split_calendar, subscriptions, tickets,
 };
 
-pub(super) const KIND_EVENT: usize = 0;
-pub(super) const KIND_BILL: usize = 1;
-pub(super) const KIND_PARCEL: usize = 2;
-pub(super) const KIND_RECEIPT: usize = 3;
-pub(super) const KIND_TICKET: usize = 4;
-pub(super) const KIND_SUBSCRIPTION: usize = 5;
-pub(super) const KIND_RESERVATION: usize = 6;
-
 /// Per-`pipeline::run` tally of successful artifact filings. Used to
 /// emit one compact INFO line per source message instead of one per
 /// artifact.
 #[derive(Default)]
 pub(super) struct Summary {
-    /// `extractor name -> per-kind counts` (indexed by the `KIND_*`
-    /// constants). `BTreeMap` so the rendered string is stable across
-    /// invocations.
+    /// `extractor name -> per-kind counts` (indexed by `Kind as usize`).
+    /// `BTreeMap` so the rendered string is stable across invocations.
     counts: BTreeMap<String, [u32; 7]>,
+    /// Kinds filed for this message, each once, in first-filed order,
+    /// including ones already filed with the same content
+    /// (`FileOutcome::Kept`), which the rendered line doesn't count:
+    /// see [`Self::kinds`].
+    filed: Vec<Kind>,
     /// When set, the filer functions skip the actual target write
     /// (disk / CalDAV / SMTP / Firefly / trackers) but still bump the
     /// summary as if the write had succeeded. Reports what `--dry-run`
     /// would do.
     pub(super) dry_run: bool,
+    /// An extractor or the filing of one of its artifacts failed.
+    pub(super) failed: bool,
 }
 
 impl Summary {
     pub(super) fn new(dry_run: bool) -> Self {
         Self {
             counts: BTreeMap::new(),
+            filed: Vec::new(),
             dry_run,
+            failed: false,
         }
     }
 
-    pub(super) fn bump(&mut self, extractor: &str, kind_index: usize) {
+    pub(super) fn bump(&mut self, extractor: &str, kind: Kind) {
+        self.keep(kind);
+        let kind_index = kind as usize;
         // Avoid allocating a new `String` on every bump — only allocate
         // when this is the first sighting of the extractor. `BTreeMap`
         // has no `entry_ref`, so we do the two-lookup dance manually.
@@ -67,8 +69,22 @@ impl Summary {
         }
     }
 
+    /// Record that an artifact of this kind was already filed as is.
+    pub(super) fn keep(&mut self, kind: Kind) {
+        if !self.filed.contains(&kind) {
+            self.filed.push(kind);
+        }
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.counts.is_empty()
+    }
+
+    /// The artifact kinds filed for this message, each once, counting
+    /// ones already filed unchanged: a message processed a second time
+    /// (a retry, a rescan) is still about the same thing.
+    pub(super) fn kinds(&self) -> Vec<Kind> {
+        self.filed.clone()
     }
 
     /// Render as e.g. `easyjet=2 events, ns=1 bill + 1 event`.
@@ -81,13 +97,21 @@ impl Summary {
             let _ = write!(out, "{extractor}=");
             let mut wrote_kind = false;
             for (count, singular, plural) in [
-                (counts[KIND_EVENT], "event", "events"),
-                (counts[KIND_BILL], "bill", "bills"),
-                (counts[KIND_PARCEL], "parcel", "parcels"),
-                (counts[KIND_RECEIPT], "receipt", "receipts"),
-                (counts[KIND_TICKET], "ticket", "tickets"),
-                (counts[KIND_SUBSCRIPTION], "subscription", "subscriptions"),
-                (counts[KIND_RESERVATION], "reservation", "reservations"),
+                (counts[Kind::Event as usize], "event", "events"),
+                (counts[Kind::Bill as usize], "bill", "bills"),
+                (counts[Kind::Parcel as usize], "parcel", "parcels"),
+                (counts[Kind::Receipt as usize], "receipt", "receipts"),
+                (counts[Kind::Ticket as usize], "ticket", "tickets"),
+                (
+                    counts[Kind::Subscription as usize],
+                    "subscription",
+                    "subscriptions",
+                ),
+                (
+                    counts[Kind::Reservation as usize],
+                    "reservation",
+                    "reservations",
+                ),
             ] {
                 if count == 0 {
                     continue;
@@ -121,6 +145,7 @@ pub(super) fn file_event_artifact(
                 error = format!("{e:#}"),
                 "failed to read event body"
             );
+            summary.failed = true;
             return;
         }
     };
@@ -134,6 +159,7 @@ pub(super) fn file_event_artifact(
                 error = format!("{e:#}"),
                 "failed to parse event body"
             );
+            summary.failed = true;
             return;
         }
     };
@@ -166,7 +192,7 @@ pub(super) fn file_reservation_json(
     summary: &mut Summary,
 ) {
     if summary.dry_run {
-        summary.bump(extractor, KIND_RESERVATION);
+        summary.bump(extractor, Kind::Reservation);
         return;
     }
     match reservations::file_reservation(&artifact.path, reservations_dir, message_date) {
@@ -174,8 +200,10 @@ pub(super) fn file_reservation_json(
         // a multi-leg itinerary counts as several events.
         Ok(outcomes) => {
             for outcome in outcomes {
-                if !matches!(outcome, FileOutcome::Kept(_)) {
-                    summary.bump(extractor, KIND_RESERVATION);
+                if matches!(outcome, FileOutcome::Kept(_)) {
+                    summary.keep(Kind::Reservation);
+                } else {
+                    summary.bump(extractor, Kind::Reservation);
                 }
             }
         }
@@ -186,6 +214,7 @@ pub(super) fn file_reservation_json(
                 error = format!("{e:#}"),
                 "failed to file reservation"
             );
+            summary.failed = true;
         }
     }
 }
@@ -218,6 +247,7 @@ pub(super) fn cancel_superseded_legs(
                 error = format!("{e:#}"),
                 "failed to cancel superseded legs"
             );
+            summary.failed = true;
             return;
         }
     };
@@ -232,6 +262,7 @@ pub(super) fn cancel_superseded_legs(
                     error = format!("{e:#}"),
                     "failed to convert cancelled leg"
                 );
+                summary.failed = true;
                 continue;
             }
         };
@@ -258,6 +289,7 @@ pub(super) fn file_reservation_artifact(
                 error = format!("{e:#}"),
                 "failed to convert reservation"
             );
+            summary.failed = true;
             return;
         }
     };
@@ -283,14 +315,14 @@ pub(super) fn file_bill_artifact(
     summary: &mut Summary,
 ) {
     if summary.dry_run {
-        summary.bump(extractor, KIND_BILL);
+        summary.bump(extractor, Kind::Bill);
         return;
     }
     match bills::file_bill(&artifact.path, bills_dir, firefly, message_date) {
         Ok(FileOutcome::Created(_) | FileOutcome::Updated(_)) => {
-            summary.bump(extractor, KIND_BILL);
+            summary.bump(extractor, Kind::Bill);
         }
-        Ok(FileOutcome::Kept(_)) => {}
+        Ok(FileOutcome::Kept(_)) => summary.keep(Kind::Bill),
         Err(e) => {
             warn!(
                 extractor,
@@ -298,6 +330,7 @@ pub(super) fn file_bill_artifact(
                 error = format!("{e:#}"),
                 "failed to file bill"
             );
+            summary.failed = true;
         }
     }
 }
@@ -315,10 +348,6 @@ pub(super) fn file_bill_blob_artifact(
     message_date: Option<DateTime<FixedOffset>>,
     summary: &mut Summary,
 ) {
-    if summary.dry_run {
-        summary.bump(extractor, KIND_BILL);
-        return;
-    }
     let Some((pair, received_at)) = sibling_json_body(all_artifacts, Kind::Bill, &artifact.slug)
         .and_then(|body| {
             let pair = bills::paired_name_from_json(&body)?;
@@ -331,8 +360,14 @@ pub(super) fn file_bill_blob_artifact(
             slug = %artifact.slug,
             "bill blob has no same-slug .bill.json sibling; dropping"
         );
+        summary.failed = true;
         return;
     };
+    // After the pairing, so a dry run counts only what a live one files.
+    if summary.dry_run {
+        summary.bump(extractor, Kind::Bill);
+        return;
+    }
     match bills::file_bill_blob(
         &artifact.path,
         &artifact.ext,
@@ -341,9 +376,9 @@ pub(super) fn file_bill_blob_artifact(
         received_at,
     ) {
         Ok(FileOutcome::Created(_) | FileOutcome::Updated(_)) => {
-            summary.bump(extractor, KIND_BILL);
+            summary.bump(extractor, Kind::Bill);
         }
-        Ok(FileOutcome::Kept(_)) => {}
+        Ok(FileOutcome::Kept(_)) => summary.keep(Kind::Bill),
         Err(e) => {
             warn!(
                 extractor,
@@ -351,6 +386,7 @@ pub(super) fn file_bill_blob_artifact(
                 error = format!("{e:#}"),
                 "failed to file bill blob"
             );
+            summary.failed = true;
         }
     }
 }
@@ -364,14 +400,14 @@ pub(super) fn file_parcel_artifact(
     summary: &mut Summary,
 ) {
     if summary.dry_run {
-        summary.bump(extractor, KIND_PARCEL);
+        summary.bump(extractor, Kind::Parcel);
         return;
     }
     match parcels::file_parcel(&artifact.path, parcels_dir, trackers, message_date) {
         Ok(FileOutcome::Created(_) | FileOutcome::Updated(_)) => {
-            summary.bump(extractor, KIND_PARCEL);
+            summary.bump(extractor, Kind::Parcel);
         }
-        Ok(FileOutcome::Kept(_)) => {}
+        Ok(FileOutcome::Kept(_)) => summary.keep(Kind::Parcel),
         Err(e) => {
             warn!(
                 extractor,
@@ -379,6 +415,7 @@ pub(super) fn file_parcel_artifact(
                 error = format!("{e:#}"),
                 "failed to file parcel"
             );
+            summary.failed = true;
         }
     }
 }
@@ -391,8 +428,12 @@ fn file_single(
     message_date: Option<DateTime<FixedOffset>>,
     summary: &mut Summary,
 ) {
+    // The disabled sink drops the event: nothing is filed.
+    if matches!(event_sink, EventSinkKind::Disabled) {
+        return;
+    }
     if summary.dry_run {
-        summary.bump(extractor, KIND_EVENT);
+        summary.bump(extractor, Kind::Event);
         return;
     }
     // An event whose source didn't say when it was created is dated by
@@ -414,6 +455,7 @@ fn file_single(
                 error = format!("{e:#}"),
                 "failed to date event by its message"
             );
+            summary.failed = true;
             return;
         }
     };
@@ -432,17 +474,17 @@ fn file_single(
         // Count toward the summary anyway; the user-visible "filed N
         // events" line should reflect what arrived, not the network
         // optimisation underneath.
-        summary.bump(extractor, KIND_EVENT);
+        summary.bump(extractor, Kind::Event);
         return;
     }
     match event_sink.file(event) {
         Ok(FileOutcome::Created(_) | FileOutcome::Updated(_)) => {
-            summary.bump(extractor, KIND_EVENT);
+            summary.bump(extractor, Kind::Event);
             if let (Some(store), Some(h)) = (seen, hash.as_deref()) {
                 store.mark(seen::Kind::Event, &event.uid, h);
             }
         }
-        Ok(FileOutcome::Kept(_)) => {}
+        Ok(FileOutcome::Kept(_)) => summary.keep(Kind::Event),
         Err(e) => {
             warn!(
                 extractor,
@@ -450,6 +492,7 @@ fn file_single(
                 error = format!("{e:#}"),
                 "failed to file event"
             );
+            summary.failed = true;
         }
     }
 }
@@ -466,14 +509,14 @@ pub(super) fn file_receipt_artifact(
     now_ts: i64,
 ) {
     if summary.dry_run {
-        summary.bump(extractor, KIND_RECEIPT);
+        summary.bump(extractor, Kind::Receipt);
         return;
     }
     match sink.file_receipt(&artifact.path, raw_message, message_date) {
         Ok(FileOutcome::Created(_) | FileOutcome::Updated(_)) => {
-            summary.bump(extractor, KIND_RECEIPT);
+            summary.bump(extractor, Kind::Receipt);
         }
-        Ok(FileOutcome::Kept(_)) => {}
+        Ok(FileOutcome::Kept(_)) => summary.keep(Kind::Receipt),
         Err(e) => {
             warn!(
                 extractor,
@@ -481,6 +524,7 @@ pub(super) fn file_receipt_artifact(
                 error = format!("{e:#}"),
                 "failed to file receipt"
             );
+            summary.failed = true;
             // The forward sink is the only receipt variant that talks
             // to the network (SMTP or a sendmail pipe). Its failures
             // are the ones a human might want to see on the dashboard,
@@ -521,10 +565,6 @@ pub(super) fn file_receipt_blob_artifact(
     message_date: Option<DateTime<FixedOffset>>,
     summary: &mut Summary,
 ) {
-    if summary.dry_run {
-        summary.bump(extractor, KIND_RECEIPT);
-        return;
-    }
     let Some((pair, received_at)) = sibling_json_body(all_artifacts, Kind::Receipt, &artifact.slug)
         .and_then(|body| {
             let pair = receipts::paired_name_from_json(&body)?;
@@ -537,8 +577,14 @@ pub(super) fn file_receipt_blob_artifact(
             slug = %artifact.slug,
             "receipt blob has no same-slug .receipt.json sibling; dropping"
         );
+        summary.failed = true;
         return;
     };
+    // After the pairing, so a dry run counts only what a live one files.
+    if summary.dry_run {
+        summary.bump(extractor, Kind::Receipt);
+        return;
+    }
     match sink.file_receipt_blob(
         &artifact.path,
         &artifact.ext,
@@ -546,9 +592,9 @@ pub(super) fn file_receipt_blob_artifact(
         received_at,
     ) {
         Ok(Some(FileOutcome::Created(_) | FileOutcome::Updated(_))) => {
-            summary.bump(extractor, KIND_RECEIPT);
+            summary.bump(extractor, Kind::Receipt);
         }
-        Ok(Some(FileOutcome::Kept(_))) => {}
+        Ok(Some(FileOutcome::Kept(_))) => summary.keep(Kind::Receipt),
         Ok(None) => {
             // Forward-sink no-op: nothing to record.
         }
@@ -559,6 +605,7 @@ pub(super) fn file_receipt_blob_artifact(
                 error = format!("{e:#}"),
                 "failed to file receipt blob"
             );
+            summary.failed = true;
         }
     }
 }
@@ -594,14 +641,14 @@ pub(super) fn file_subscription_artifact(
     summary: &mut Summary,
 ) {
     if summary.dry_run {
-        summary.bump(extractor, KIND_SUBSCRIPTION);
+        summary.bump(extractor, Kind::Subscription);
         return;
     }
     match subscriptions::file_subscription(&artifact.path, subscriptions_dir, message_date) {
         Ok(FileOutcome::Created(_) | FileOutcome::Updated(_)) => {
-            summary.bump(extractor, KIND_SUBSCRIPTION);
+            summary.bump(extractor, Kind::Subscription);
         }
-        Ok(FileOutcome::Kept(_)) => {}
+        Ok(FileOutcome::Kept(_)) => summary.keep(Kind::Subscription),
         Err(e) => {
             warn!(
                 extractor,
@@ -609,6 +656,7 @@ pub(super) fn file_subscription_artifact(
                 error = format!("{e:#}"),
                 "failed to file subscription"
             );
+            summary.failed = true;
         }
     }
 }
@@ -623,7 +671,7 @@ pub(super) fn file_ticket_artifact(
     summary: &mut Summary,
 ) {
     if summary.dry_run {
-        summary.bump(extractor, KIND_TICKET);
+        summary.bump(extractor, Kind::Ticket);
         return;
     }
     match sink.file_ticket(
@@ -635,9 +683,9 @@ pub(super) fn file_ticket_artifact(
         message_date,
     ) {
         Ok(FileOutcome::Created(_) | FileOutcome::Updated(_)) => {
-            summary.bump(extractor, KIND_TICKET);
+            summary.bump(extractor, Kind::Ticket);
         }
-        Ok(FileOutcome::Kept(_)) => {}
+        Ok(FileOutcome::Kept(_)) => summary.keep(Kind::Ticket),
         Err(e) => {
             warn!(
                 extractor,
@@ -645,6 +693,7 @@ pub(super) fn file_ticket_artifact(
                 error = format!("{e:#}"),
                 "failed to file ticket"
             );
+            summary.failed = true;
         }
     }
 }
@@ -887,7 +936,7 @@ mod tests {
     #[test]
     fn summary_bump_records_one_kind() {
         let mut s = Summary::default();
-        s.bump("ns", KIND_BILL);
+        s.bump("ns", Kind::Bill);
         assert!(!s.is_empty());
         assert_eq!(s.render(), "ns=1 bill");
     }
@@ -895,24 +944,24 @@ mod tests {
     #[test]
     fn summary_bump_pluralises_at_two() {
         let mut s = Summary::default();
-        s.bump("easyjet", KIND_EVENT);
-        s.bump("easyjet", KIND_EVENT);
+        s.bump("easyjet", Kind::Event);
+        s.bump("easyjet", Kind::Event);
         assert_eq!(s.render(), "easyjet=2 events");
     }
 
     #[test]
     fn summary_multiple_kinds_joined_with_plus() {
         let mut s = Summary::default();
-        s.bump("ns", KIND_BILL);
-        s.bump("ns", KIND_EVENT);
+        s.bump("ns", Kind::Bill);
+        s.bump("ns", Kind::Event);
         assert_eq!(s.render(), "ns=1 event + 1 bill");
     }
 
     #[test]
     fn summary_multiple_extractors_joined_with_comma() {
         let mut s = Summary::default();
-        s.bump("a", KIND_EVENT);
-        s.bump("b", KIND_BILL);
+        s.bump("a", Kind::Event);
+        s.bump("b", Kind::Bill);
         assert_eq!(s.render(), "a=1 event, b=1 bill");
     }
 
@@ -1248,6 +1297,39 @@ END:VCALENDAR\r
             b"%PDF"
         );
         assert_eq!(summary.render(), "ex=2 bills");
+    }
+
+    /// An orphan blob is dropped on a live run, so a dry run must not
+    /// count it either; the drop marks the message failed, so
+    /// imap-scan leaves it where it is.
+    #[test]
+    fn dry_run_does_not_count_an_orphan_blob() {
+        let src = tempfile::TempDir::new().unwrap();
+        let pdf = src.path().join("acme.bill.pdf");
+        fs::write(&pdf, b"%PDF").unwrap();
+        let arts = vec![Artifact {
+            kind: Kind::Bill,
+            path: pdf,
+            slug: "acme".into(),
+            ext: "pdf".into(),
+        }];
+        let mut summary = Summary::new(true);
+        file_bill_blob_artifact("ex", &arts[0], &arts, src.path(), None, &mut summary);
+        assert!(summary.kinds().is_empty());
+        assert!(summary.failed);
+    }
+
+    /// A bill that can't be filed marks the message failed.
+    #[test]
+    fn a_failed_filing_marks_the_message_failed() {
+        let out = tempfile::TempDir::new().unwrap();
+        let bad = out.path().join("acme.bill.json");
+        fs::write(&bad, "not json").unwrap();
+        let art = artifact(Kind::Bill, bad);
+        let mut summary = Summary::new(false);
+        file_bill_artifact("ex", &art, out.path(), None, None, &mut summary);
+        assert!(summary.kinds().is_empty());
+        assert!(summary.failed);
     }
 
     /// With a dedup store, an event CalDAV already has unchanged

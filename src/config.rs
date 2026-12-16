@@ -91,6 +91,14 @@ pub struct Config {
     /// before the MTA has verified DKIM, checks the `From:` alone.
     #[serde(default)]
     pub trusted_forwarders: Vec<String>,
+    /// `imap-scan` only: move each message into a mailbox chosen by
+    /// what was filed from it, e.g. `parcel = "Packages"`. Keys are
+    /// artifact kinds; a message that produced several goes by the
+    /// first in `imap_scan::MOVE_PRIORITY`. Messages that produced
+    /// nothing stay put, and so do messages already in their mailbox. Setting this opens the mailbox read-write; pass
+    /// `--no-move` to scan read-only anyway.
+    #[serde(default)]
+    pub imap_move: std::collections::HashMap<crate::artifacts::Kind, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -201,6 +209,7 @@ const TOP_LEVEL_FIELDS: &[&str] = &[
     "seventeentrack",
     "firefly",
     "trusted_forwarders",
+    "imap_move",
 ];
 
 /// If `body` contains a top-level key nested inside a `[table]`, return
