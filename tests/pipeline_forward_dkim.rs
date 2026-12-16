@@ -72,7 +72,7 @@ fn dkim_extractor_fired(raw: &[u8], policy: DkimPolicy) -> bool {
 }
 
 fn event_exists(dir: &Path) -> bool {
-    dir.join("dkim-marker@example.ics").exists()
+    dir.join("dkim-marker@example.com.ics").exists()
 }
 
 const ENFORCE: DkimPolicy = DkimPolicy::Enforce { received_at: None };
