@@ -88,8 +88,20 @@ pub fn file_parcel(
             Value::String(super::json_target::format_received_at(date)),
         );
     }
+    // Drop any extractor-supplied `trackingUrl` that isn't an absolute
+    // `http(s)://` URL. The value comes from parsed mail, so a hostile
+    // sender could otherwise hand downstream readers (the web UI,
+    // the Home Assistant integration) a `javascript:` or `data:` URL
+    // that renders as a clickable link.
+    if let Some(obj) = incoming.as_object_mut()
+        && let Some(raw) = obj.get("trackingUrl").and_then(Value::as_str)
+        && !is_safe_tracking_url(raw)
+    {
+        obj.remove("trackingUrl");
+    }
     // Synthesise a trackingUrl for well-known carriers when the
-    // extractor didn't supply one. Extractor-provided URLs always win.
+    // extractor didn't supply one (or supplied one we just rejected).
+    // Safe extractor-provided URLs win over synthesis.
     if let Some(obj) = incoming.as_object_mut()
         && !obj.contains_key("trackingUrl")
         && let Some(carrier) = parcel.carrier_id()
@@ -368,6 +380,15 @@ fn with_initial_history(incoming: Value) -> Value {
 /// public tracking page; format changes on their side are the failure
 /// mode. Keep the list short and only add carriers with a stable,
 /// tracking-number-only URL scheme.
+/// Whether a `trackingUrl` string is safe to hand to downstream
+/// readers. Must parse as an absolute URL with an `http` or `https`
+/// scheme; anything else is a mail-borne attack vector.
+fn is_safe_tracking_url(raw: &str) -> bool {
+    url::Url::parse(raw.trim())
+        .map(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+        .unwrap_or(false)
+}
+
 fn tracking_url_for(carrier: &str, tracking: &str) -> Option<String> {
     let enc = percent_encoding::utf8_percent_encode(tracking, percent_encoding::NON_ALPHANUMERIC)
         .to_string();
@@ -523,6 +544,56 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(dir.join("TQ123GB.json")).unwrap())
                 .unwrap();
         assert_eq!(v["trackingUrl"], "https://example.org/custom");
+    }
+
+    #[test]
+    fn file_parcel_drops_javascript_tracking_url() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("in.json");
+        std::fs::write(
+            &src,
+            br#"{"trackingNumber":"TQ123GB","provider":{"@id":"royal-mail"},
+                 "trackingUrl":"javascript:alert(1)"}"#,
+        )
+        .unwrap();
+        let dir = tmp.path().join("out");
+        std::fs::create_dir_all(&dir).unwrap();
+        file_parcel(&src, &dir, None, None).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("TQ123GB.json")).unwrap())
+                .unwrap();
+        // The hostile URL is gone; the royal-mail synthesis fills in.
+        let url = v["trackingUrl"].as_str().unwrap();
+        assert!(url.starts_with("https://www.royalmail.com/"), "got: {url}");
+    }
+
+    #[test]
+    fn file_parcel_drops_unsafe_tracking_url_without_synthesis() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("in.json");
+        std::fs::write(
+            &src,
+            br#"{"trackingNumber":"X1","trackingUrl":"data:text/html,<script>"}"#,
+        )
+        .unwrap();
+        let dir = tmp.path().join("out");
+        std::fs::create_dir_all(&dir).unwrap();
+        file_parcel(&src, &dir, None, None).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("X1.json")).unwrap()).unwrap();
+        assert!(v.get("trackingUrl").is_none(), "got: {v}");
+    }
+
+    #[test]
+    fn is_safe_tracking_url_rules() {
+        assert!(is_safe_tracking_url("https://example.org/t"));
+        assert!(is_safe_tracking_url("http://example.org/t"));
+        assert!(!is_safe_tracking_url("javascript:alert(1)"));
+        assert!(!is_safe_tracking_url("data:text/html,x"));
+        assert!(!is_safe_tracking_url("file:///etc/passwd"));
+        assert!(!is_safe_tracking_url("/relative/path"));
+        assert!(!is_safe_tracking_url("not a url"));
+        assert!(!is_safe_tracking_url("https://"));
     }
 
     #[test]
