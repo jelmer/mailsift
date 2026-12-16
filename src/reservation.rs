@@ -1212,25 +1212,20 @@ mod tests {
     }
 
     #[test]
-    fn an_airport_name_that_repeats_the_code_is_dropped() {
-        let v = json!({
-            "@type": "FlightReservation",
-            "reservationNumber": "ABC123",
-            "reservationFor": {
-                "@type": "Flight",
-                "flightNumber": "1",
-                "airline": {"iataCode": "XA"},
-                "departureAirport": {"iataCode": "HNL", "name": "HNL"},
-                "arrivalAirport": {"iataCode": "LAX", "name": "lax "},
-                "departureTime": "2026-07-20T08:00:00-10:00"
-            }
-        });
-        let ev = first(convert(&v).unwrap());
-        assert!(
-            ev.body.contains("SUMMARY:Flight XA1: HNL -> LAX"),
-            "{}",
-            ev.body
+    fn airport_label_drops_a_name_that_matches_the_code() {
+        let label = |v: serde_json::Value| airport_label(Some(&serde_json::from_value(v).unwrap()));
+        assert_eq!(
+            label(json!({"iataCode": "HNL", "name": "HNL"})).as_deref(),
+            Some("HNL")
         );
-        assert!(ev.body.contains("LOCATION:HNL\r\n"), "{}", ev.body);
+        assert_eq!(
+            label(json!({"iataCode": "LAX", "name": "lax "})).as_deref(),
+            Some("LAX")
+        );
+        assert_eq!(
+            label(json!({"iataCode": "DUB", "name": "Dublin"})).as_deref(),
+            Some("DUB (Dublin)")
+        );
+        assert_eq!(label(json!({"name": "Dublin"})).as_deref(), Some("Dublin"));
     }
 }
