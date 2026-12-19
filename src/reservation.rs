@@ -720,16 +720,17 @@ fn line_event(
 
 fn airport_label(place: Option<&Place>) -> Option<String> {
     let place = place?;
-    let code = place
-        .iata_code
+    let code = place.iata_code.as_deref().or(place.identifier.as_deref());
+    // Drop the name if it matches the code: some senders repeat the
+    // code as the name, which would read "HNL (HNL)".
+    let name = place
+        .name
         .as_deref()
-        .or(place.identifier.as_deref())
-        .map(str::to_string);
-    let name = place.name.clone();
+        .filter(|n| code.is_none_or(|c| !n.trim().eq_ignore_ascii_case(c)));
     match (code, name) {
         (Some(c), Some(n)) => Some(format!("{c} ({n})")),
-        (Some(c), None) => Some(c),
-        (None, Some(n)) => Some(n),
+        (Some(c), None) => Some(c.to_string()),
+        (None, Some(n)) => Some(n.to_string()),
         (None, None) => None,
     }
 }
@@ -1208,5 +1209,23 @@ mod tests {
             "got: {}",
             ev.body
         );
+    }
+
+    #[test]
+    fn airport_label_drops_a_name_that_matches_the_code() {
+        let label = |v: serde_json::Value| airport_label(Some(&serde_json::from_value(v).unwrap()));
+        assert_eq!(
+            label(json!({"iataCode": "HNL", "name": "HNL"})).as_deref(),
+            Some("HNL")
+        );
+        assert_eq!(
+            label(json!({"iataCode": "LAX", "name": "lax "})).as_deref(),
+            Some("LAX")
+        );
+        assert_eq!(
+            label(json!({"iataCode": "DUB", "name": "Dublin"})).as_deref(),
+            Some("DUB (Dublin)")
+        );
+        assert_eq!(label(json!({"name": "Dublin"})).as_deref(), Some("Dublin"));
     }
 }
