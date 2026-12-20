@@ -217,6 +217,12 @@ calendar events. If you want a bill's due date to show on the calendar,
 emit both a `.bill.json` *and* a `.event.ics` from the same run -
 explicit beats clever.
 
+Give every date-time a timezone: a UTC offset or `Z` in JSON
+(`2026-04-10T18:45:00+02:00`), a `TZID` or `Z` in an `.ics`. mailsift
+logs a warning naming the field when an event's `DTSTART` / `DTEND` or
+one of a reservation's times has none. Whole dates (`2026-04-10`) are
+fine.
+
 ### Recommended optional fields
 
 The core fields above are the minimum. Everything else is passed through
