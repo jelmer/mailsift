@@ -72,6 +72,35 @@ impl SingleEvent {
     }
 }
 
+/// The names of the `DTSTART` / `DTEND` properties in an iCalendar body
+/// that are floating: a date-time with neither a UTC marker nor a TZID.
+/// Whole-day values are not floating.
+pub fn floating_times(body: &str) -> Result<Vec<&'static str>> {
+    use icalendar::{CalendarDateTime, DatePerhapsTime};
+    let calendar: Calendar = body
+        .parse()
+        .map_err(|e| anyhow!("parsing calendar body: {e}"))?;
+    let is_floating = |time: Option<DatePerhapsTime>| {
+        matches!(
+            time,
+            Some(DatePerhapsTime::DateTime(CalendarDateTime::Floating(_)))
+        )
+    };
+    let mut out = Vec::new();
+    for component in &calendar.components {
+        let CalendarComponent::Event(event) = component else {
+            continue;
+        };
+        if is_floating(event.get_start()) {
+            out.push("DTSTART");
+        }
+        if is_floating(event.get_end()) {
+            out.push("DTEND");
+        }
+    }
+    Ok(out)
+}
+
 /// The newest `DTSTAMP` among the VEVENTs of an iCalendar body, or
 /// `None` if none carries a usable one.
 pub fn dtstamp_in(body: &str) -> Result<Option<DateTime<Utc>>> {
@@ -286,6 +315,45 @@ END:VCALENDAR\r\n";
         let incoming = Some(at("2025-10-28T10:00:00Z"));
         assert!(!event_is_newer(b"not a calendar", "x", incoming));
         assert!(!event_is_newer(&[0xff, 0xfe], "x", incoming));
+    }
+
+    fn event_with(times: &str) -> String {
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n\
+             BEGIN:VEVENT\r\nUID:evt-1@example.org\r\n\
+             {times}\
+             SUMMARY:Lunch\r\n\
+             END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+    }
+
+    #[test]
+    fn floating_times_names_the_properties_without_a_timezone() {
+        let body = event_with("DTSTART:20260201T100000\r\nDTEND:20260201T110000\r\n");
+        assert_eq!(floating_times(&body).unwrap(), vec!["DTSTART", "DTEND"]);
+
+        let body = event_with("DTSTART:20260201T100000Z\r\nDTEND:20260201T110000\r\n");
+        assert_eq!(floating_times(&body).unwrap(), vec!["DTEND"]);
+    }
+
+    #[test]
+    fn floating_times_accepts_utc_zoned_and_whole_day_values() {
+        for times in [
+            "DTSTART:20260201T100000Z\r\nDTEND:20260201T110000Z\r\n",
+            "DTSTART;TZID=Europe/Dublin:20260201T100000\r\n",
+            "DTSTART;VALUE=DATE:20260201\r\nDTEND;VALUE=DATE:20260202\r\n",
+            "",
+        ] {
+            assert_eq!(
+                floating_times(&event_with(times)).unwrap(),
+                Vec::<&str>::new()
+            );
+        }
+    }
+
+    #[test]
+    fn floating_times_rejects_an_unparseable_body() {
+        assert!(floating_times("not a calendar").is_err());
     }
 
     #[test]

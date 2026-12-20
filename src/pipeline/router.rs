@@ -18,8 +18,8 @@ use crate::artifacts::{Artifact, Kind};
 use crate::reservation;
 use crate::seen::{self, Store as SeenStore};
 use crate::targets::{
-    EventSink, EventSinkKind, FileOutcome, SingleEvent, bills, json_target, parcels, receipts,
-    reservations, split_calendar, subscriptions, tickets,
+    EventSink, EventSinkKind, FileOutcome, SingleEvent, bills, floating_times, json_target,
+    parcels, receipts, reservations, split_calendar, subscriptions, tickets,
 };
 
 pub(super) const KIND_EVENT: usize = 0;
@@ -104,6 +104,34 @@ impl Summary {
     }
 }
 
+/// Warn about the date-times in an extractor's artifact that have no
+/// timezone. Such a time is read in whatever zone its consumer happens
+/// to be in, which is rarely where the event is.
+fn warn_floating_times<S: AsRef<str>>(
+    extractor: &str,
+    artifact: &Artifact,
+    floating: anyhow::Result<Vec<S>>,
+) {
+    match floating {
+        Ok(fields) if fields.is_empty() => {}
+        Ok(fields) => {
+            let fields: Vec<&str> = fields.iter().map(AsRef::as_ref).collect();
+            warn!(
+                extractor,
+                path = %artifact.path.display(),
+                fields = fields.join(", "),
+                "date-time has no timezone"
+            );
+        }
+        Err(e) => warn!(
+            extractor,
+            path = %artifact.path.display(),
+            error = format!("{e:#}"),
+            "failed to check artifact for date-times without a timezone"
+        ),
+    }
+}
+
 pub(super) fn file_event_artifact(
     extractor: &str,
     artifact: &Artifact,
@@ -146,6 +174,7 @@ pub(super) fn file_event_artifact(
         );
         return;
     }
+    warn_floating_times(extractor, artifact, floating_times(&body));
 
     for event in &singles {
         file_single(extractor, event, event_sink, seen, message_date, summary);
@@ -269,6 +298,11 @@ pub(super) fn file_reservation_artifact(
         );
         return;
     }
+    warn_floating_times(
+        extractor,
+        artifact,
+        reservation::floating_times_file(&artifact.path),
+    );
     for single in &singles {
         file_single(extractor, single, event_sink, seen, message_date, summary);
     }

@@ -459,14 +459,99 @@ pub fn convert(json: &serde_json::Value) -> Result<Vec<SingleEvent>> {
     Ok(parsed.into_iter().filter_map(render).collect())
 }
 
-/// Parse a `.reservation.json` file from disk and convert.
-pub fn convert_file(path: &Path) -> Result<Vec<SingleEvent>> {
+fn read_file(path: &Path) -> Result<Vec<Reservation>> {
     let body =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let json: serde_json::Value = serde_json::from_str(&body)
         .with_context(|| format!("parsing reservation JSON {}", path.display()))?;
-    let parsed = deserialise_one_or_many(json)?;
-    Ok(parsed.into_iter().filter_map(render).collect())
+    deserialise_one_or_many(json)
+}
+
+/// Parse a `.reservation.json` file from disk and convert.
+pub fn convert_file(path: &Path) -> Result<Vec<SingleEvent>> {
+    Ok(read_file(path)?.into_iter().filter_map(render).collect())
+}
+
+impl Reservation {
+    /// Every date-time field this reservation carries, by its JSON
+    /// path.
+    fn date_times(&self) -> Vec<(&'static str, &DateTimeField)> {
+        let fields: Vec<(&'static str, Option<&DateTimeField>)> = match self {
+            Reservation::Flight(r) => vec![
+                (
+                    "reservationFor.departureTime",
+                    Some(&r.reservation_for.departure_time),
+                ),
+                (
+                    "reservationFor.arrivalTime",
+                    r.reservation_for.arrival_time.as_ref(),
+                ),
+            ],
+            Reservation::Train(r) | Reservation::Bus(r) | Reservation::Boat(r) => vec![
+                (
+                    "reservationFor.departureTime",
+                    Some(&r.reservation_for.departure_time),
+                ),
+                (
+                    "reservationFor.arrivalTime",
+                    r.reservation_for.arrival_time.as_ref(),
+                ),
+            ],
+            Reservation::Lodging(r) => vec![
+                ("checkinTime", r.checkin_time.as_ref()),
+                ("checkoutTime", r.checkout_time.as_ref()),
+            ],
+            Reservation::Event(r) => vec![
+                (
+                    "reservationFor.startDate",
+                    r.reservation_for.start_date.as_ref(),
+                ),
+                (
+                    "reservationFor.doorTime",
+                    r.reservation_for.door_time.as_ref(),
+                ),
+                (
+                    "reservationFor.endDate",
+                    r.reservation_for.end_date.as_ref(),
+                ),
+            ],
+            Reservation::Food(r) => vec![("startTime", Some(&r.start_time))],
+            Reservation::RentalCar(r) => vec![
+                ("pickupTime", Some(&r.pickup_time)),
+                ("dropoffTime", r.dropoff_time.as_ref()),
+            ],
+            Reservation::Unknown => vec![],
+        };
+        fields
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, value?)))
+            .collect()
+    }
+}
+
+fn floating_times(reservations: &[Reservation]) -> Vec<String> {
+    let many = reservations.len() > 1;
+    let mut out = Vec::new();
+    for (i, reservation) in reservations.iter().enumerate() {
+        for (name, value) in reservation.date_times() {
+            if !matches!(value, DateTimeField::Floating(_)) {
+                continue;
+            }
+            out.push(if many {
+                format!("[{i}].{name}")
+            } else {
+                name.to_owned()
+            });
+        }
+    }
+    out
+}
+
+/// The JSON paths of the date-time fields in a `.reservation.json`
+/// file that have no UTC offset. Whole dates are not date-times. In a
+/// file of several reservations each path leads with its index.
+pub fn floating_times_file(path: &Path) -> Result<Vec<String>> {
+    Ok(floating_times(&read_file(path)?))
 }
 
 /// Render one reservation to a `SingleEvent`. Returns `None` for
@@ -1146,6 +1231,55 @@ mod tests {
             events[0].body.contains("DTEND;VALUE=DATE:20260715"),
             "got: {}",
             events[0].body
+        );
+    }
+
+    fn floating_in(json: serde_json::Value) -> Vec<String> {
+        floating_times(&deserialise_one_or_many(json).unwrap())
+    }
+
+    #[test]
+    fn floating_times_names_date_times_without_an_offset() {
+        assert_eq!(
+            floating_in(serde_json::json!({
+                "@type": "LodgingReservation",
+                "modifiedTime": "2026-06-01T09:00:00",
+                "checkinTime": "2026-07-12T15:00:00",
+                "checkoutDate": "2026-07-14",
+            })),
+            vec!["checkinTime"]
+        );
+        assert_eq!(
+            floating_in(serde_json::json!({
+                "@type": "EventReservation",
+                "reservationFor": {
+                    "name": "Concert",
+                    "startDate": "2026-07-12T20:00:00+02:00",
+                    "doorTime": "2026-07-12 19:00",
+                    "endDate": "2026-07-12T23:00",
+                },
+            })),
+            vec!["reservationFor.doorTime", "reservationFor.endDate"]
+        );
+    }
+
+    #[test]
+    fn floating_times_indexes_the_reservations_of_an_array() {
+        let flight = |departure: &str, arrival: &str| {
+            serde_json::json!({
+                "@type": "FlightReservation",
+                "reservationFor": {"departureTime": departure, "arrivalTime": arrival},
+            })
+        };
+        assert_eq!(
+            floating_in(serde_json::json!([
+                flight("2026-07-12T18:45:00Z", "2026-07-12T21:00:00+02:00"),
+                flight("2026-07-19T18:45:00", "2026-07-19T21:00:00"),
+            ])),
+            vec![
+                "[1].reservationFor.departureTime",
+                "[1].reservationFor.arrivalTime"
+            ]
         );
     }
 
