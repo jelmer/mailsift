@@ -364,6 +364,9 @@ fn artifact_records(a: &Artifact) -> Result<Vec<ProducedRecord>> {
 /// single rollup INFO line emitted when at least one artifact is
 /// successfully filed, so the user can correlate output back to a
 /// specific message.
+///
+/// Returns what was filed (or, with `dry_run`, would have been), so a
+/// caller can act on the message afterwards.
 pub fn run(
     raw: &[u8],
     source: &str,
@@ -372,7 +375,7 @@ pub fn run(
     dkim_policy: DkimPolicy,
     dry_run: bool,
     mut explain: Option<&mut Vec<ExplainRecord>>,
-) -> Result<()> {
+) -> Result<Filed> {
     let PipelineTargets {
         event_sink,
         bills_dir,
@@ -396,12 +399,12 @@ pub fn run(
             limit = MAX_MESSAGE_BYTES,
             "skipping oversized message; exceeds MAX_MESSAGE_BYTES"
         );
-        return Ok(());
+        return Ok(Filed::default());
     }
 
     if extractors.is_empty() {
         warn!("no extractors configured; nothing to do");
-        return Ok(());
+        return Ok(Filed::default());
     }
 
     // The outer message's ID even when a trusted forward is unwrapped
@@ -539,6 +542,7 @@ pub fn run(
             Err(e) => {
                 let elapsed = started.elapsed();
                 warn!(extractor = %ex.name, error = format!("{e:#}"), "extractor failed");
+                summary.failed = true;
                 if let Some(buf) = explain.as_deref_mut() {
                     buf.push(ExplainRecord {
                         extractor: ex.name.clone(),
@@ -896,7 +900,21 @@ pub fn run(
         }
     }
 
-    Ok(())
+    Ok(Filed {
+        kinds: summary.kinds(),
+        failed: summary.failed,
+    })
+}
+
+/// What [`run`] filed for a message.
+#[derive(Debug, Default)]
+pub struct Filed {
+    /// The artifact kinds filed, each once, counting ones already
+    /// filed unchanged.
+    pub kinds: Vec<Kind>,
+    /// An extractor failed, or filing one of its artifacts did: the
+    /// message wasn't handled in full, so it shouldn't be moved.
+    pub failed: bool,
 }
 
 /// The message's `Message-ID`, unless it has none (or an empty one).
@@ -1659,6 +1677,59 @@ Content-Type: application/pdf; name=\"invoice.pdf\"\r\n\
             true,
         );
         assert_eq!(index.message("m3@example.org").unwrap(), None);
+    }
+
+    /// What `run` returns for a booking: the event alone without a
+    /// `reservations_dir`, and the same again when everything is
+    /// already filed unchanged (`FileOutcome::Kept`), so a message
+    /// processed twice is still moved by `imap-scan`.
+    #[test]
+    fn run_returns_the_kinds_filed_including_ones_already_there() {
+        use std::path::PathBuf;
+
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let extractors =
+            extractor::discover(&[manifest_dir.join("tests/fixtures/extractors")]).unwrap();
+        let raw = std::fs::read(manifest_dir.join("tests/fixtures/eml/lodging-confirmation.eml"))
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let local = EventSinkKind::LocalDir(tmp.path().join("events"));
+        let reservations = tmp.path().join("reservations");
+        let kinds_with = |sink: &EventSinkKind, reservations_dir: Option<&Path>| {
+            run(
+                &raw,
+                "test",
+                &extractors,
+                PipelineTargets {
+                    event_sink: sink,
+                    bills_dir: None,
+                    parcels_dir: None,
+                    subscriptions_dir: None,
+                    reservations_dir,
+                    receipts: None,
+                    tickets: None,
+                    firefly: None,
+                    trackers: None,
+                    trusted_forwarders: &[],
+                    recorder: &stats::Recorder::Disabled,
+                    seen: None,
+                    message_index: None,
+                },
+                DkimPolicy::Skip,
+                false,
+                None,
+            )
+            .unwrap()
+            .kinds
+        };
+
+        let kinds = |reservations_dir| kinds_with(&local, reservations_dir);
+
+        // With no event sink the event is dropped, so nothing was filed.
+        assert_eq!(kinds_with(&EventSinkKind::Disabled, None), []);
+        assert_eq!(kinds(None), [Kind::Event]);
+        assert_eq!(kinds(Some(&reservations)), [Kind::Event, Kind::Reservation]);
+        assert_eq!(kinds(Some(&reservations)), [Kind::Event, Kind::Reservation]);
     }
 
     #[test]
