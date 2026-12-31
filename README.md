@@ -43,6 +43,26 @@ The build needs a C toolchain (for `aws-lc-rs`).
 cargo install --path . --features jmap
 ```
 
+### Container
+
+Images are published to `ghcr.io/jelmer/mailsift`. `latest` and `release`
+both point at the most recent release; there are also tags for each
+release (e.g. `v0.2.0`) and for the full id of each pushed commit.
+
+```sh
+podman run --rm -p 127.0.0.1:8088:8088 \
+    -v ./config:/etc/mailsift:ro \
+    -v ./artifacts:/artifacts:ro \
+    -v mailsift-state:/var/lib/mailsift \
+    ghcr.io/jelmer/mailsift web --listen 0.0.0.0:8088
+```
+
+The image has all optional features enabled and reads
+`/etc/mailsift/config.toml`. It includes Python and pypdf, but not the
+extractors themselves; mount those at the `extractors_dir` from your
+config. The scans and the milter need the artifact directories to be
+writable by uid 1000.
+
 ## Configure
 
 mailsift reads `$XDG_CONFIG_HOME/mailsift/config.toml` (typically
